@@ -1,0 +1,354 @@
+// Node 測試：載入全部 .gs，用記憶體中的假 Apps Script 服務，測試判斷規則、分組、Excel 解析、
+// 收集器送資料、通知與過期備案流程。
+//   node test/run-tests.js [project-dir]
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const assert = require('assert');
+
+const dir = process.argv[2] || path.join(__dirname, '..');
+const H = 3600 * 1000;
+const T = s => Date.parse(s.replace(' ', 'T') + '+08:00'); // 臺北時間字串 → ms
+
+// ---------- 假服務 ----------
+const mails = [];
+let clock = T('2026-12-05 08:00');
+
+class Range {
+  constructor(sh, r, c, nr, nc) { Object.assign(this, { sh, r, c, nr: nr || 1, nc: nc || 1 }); }
+  getValues() {
+    const out = [];
+    for (let i = 0; i < this.nr; i++) { const row = []; for (let j = 0; j < this.nc; j++) row.push(this.sh.get(this.r + i, this.c + j)); out.push(row); }
+    return out;
+  }
+  setValues(v) {
+    assert.strictEqual(v.length, this.nr, 'rows'); v.forEach((row, i) => { assert.strictEqual(row.length, this.nc, 'cols'); row.forEach((x, j) => this.sh.set(this.r + i, this.c + j, x)); });
+    return this;
+  }
+  setValue(v) { this.sh.set(this.r, this.c, v); return this; }
+  getValue() { return this.sh.get(this.r, this.c); }
+  clearContent() { for (let i = 0; i < this.nr; i++) for (let j = 0; j < this.nc; j++) this.sh.set(this.r + i, this.c + j, ''); return this; }
+  setNumberFormat() { return this; }
+  setFontWeight() { return this; }
+}
+class Sheet {
+  constructor(name) { this.name = name; this.cells = []; }
+  get(r, c) { const row = this.cells[r - 1]; const v = row ? row[c - 1] : undefined; return v === undefined ? '' : v; }
+  set(r, c, v) { while (this.cells.length < r) this.cells.push([]); this.cells[r - 1][c - 1] = v; }
+  getRange(r, c, nr, nc) { return new Range(this, r, c, nr, nc); }
+  getLastRow() { for (let i = this.cells.length; i > 0; i--) if ((this.cells[i - 1] || []).some(v => v !== '' && v !== undefined)) return i; return 0; }
+  getMaxRows() { return 1000; }
+  getName() { return this.name; }
+  appendRow(row) { const r = this.getLastRow() + 1; row.forEach((v, j) => this.set(r, j + 1, v)); }
+  insertRowAfter(r) { this.cells.splice(r, 0, []); }
+  deleteRows(r, n) { this.cells.splice(r - 1, n); }
+  setFrozenRows() {} setColumnWidth() {}
+}
+const sheets = {};
+const ss = {
+  getSheetByName: n => sheets[n] || null,
+  insertSheet: n => (sheets[n] = new Sheet(n)),
+  getSheets: () => Object.values(sheets),
+  deleteSheet: s => { delete sheets[s.name]; },
+};
+const props = {};
+const ctx = {
+  console, JSON, Math, Date: class extends Date { constructor(...a) { if (a.length) super(...a); else super(clock); } static now() { return clock; } },
+  SpreadsheetApp: { getActiveSpreadsheet: () => ss },
+  PropertiesService: { getScriptProperties: () => ({
+    getProperty: k => (k in props ? props[k] : null), setProperty: (k, v) => { props[k] = String(v); },
+    setProperties: o => Object.keys(o).forEach(k => { props[k] = String(o[k]); }), deleteProperty: k => { delete props[k]; },
+    getProperties: () => Object.assign({}, props),
+  }) },
+  LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
+  MailApp: { sendEmail: m => mails.push(m) },
+  ScriptApp: { getService: () => ({ getUrl: () => 'https://script.google.com/a/macros/example.edu.tw/s/TEST/exec' }) },
+  DriveApp: { getFolderById: id => ({ getUrl: () => 'https://drive.google.com/drive/folders/' + id }) },
+  ContentService: { createTextOutput: s => ({ s, setMimeType() { return this; } }), MimeType: { JSON: 'json' } },
+  Utilities: { getUuid: () => '00000000-0000-0000-0000-000000000000' },
+};
+ctx.module = undefined;
+vm.createContext(ctx);
+const files = fs.readdirSync(dir).filter(f => f.endsWith('.gs')).sort((a, b) => (a === 'Rules.gs' ? -1 : b === 'Rules.gs' ? 1 : a.localeCompare(b)));
+// const/let 在 vm 的 script 之間不共用，所以合成一份再執行（與 Apps Script 共用全域的行為相同）
+const src = files.map(f => fs.readFileSync(path.join(dir, f), 'utf8')).join('\n;\n') +
+  '\n;this.__x = { DEFAULT_RULES, toMs, fmtTime, inWindow, parseBattery, addPoint, evaluate, assignCart, mergeDevices, parseExportRows,' +
+  ' readSettings_, setSetting_, ingest_, readRecords_, dashboardData_, setChecked_, doPost, checkHealth_, notifyProblems_, recompute_,' +
+  ' SETTING_DEFS, DEFAULT_CARTS, STATUS_HEADERS, SHEET_SETTINGS, SHEET_CARTS, SHEET_STATUS, SHEET_LOG };';
+vm.runInContext(src, ctx, { filename: 'all.gs' });
+const G = ctx.__x;
+
+let passed = 0;
+const same = (a, b) => assert.deepStrictEqual(JSON.parse(JSON.stringify(a)), JSON.parse(JSON.stringify(b)));
+function test(name, fn) {
+  try { fn(); passed++; console.log('ok  ' + name); }
+  catch (e) { console.error('FAIL ' + name + '\n  ' + (e.stack || e)); process.exitCode = 1; }
+}
+
+// ---------- 規則 ----------
+test('toMs / fmtTime 以臺北時間換算', () => {
+  assert.strictEqual(G.toMs('2026-12-05 07:02:50'), Date.parse('2026-12-04T23:02:50Z'));
+  assert.strictEqual(G.fmtTime(G.toMs('2026-12-05 07:02:50')), '2026-12-05 07:02:50');
+  assert.strictEqual(G.toMs('2026/12/5 7:02'), Date.parse('2026-12-04T23:02:00Z'));
+  assert.strictEqual(G.toMs(''), null);
+  assert.strictEqual(G.toMs('不是時間'), null);
+});
+
+test('parseBattery 支援 0–1 小數、百分比字串', () => {
+  assert.strictEqual(G.parseBattery('1'), 100);
+  assert.strictEqual(G.parseBattery('0.02'), 2);
+  assert.strictEqual(G.parseBattery(0.545), 55);
+  assert.strictEqual(G.parseBattery('54%'), 54);
+  assert.strictEqual(G.parseBattery(87), 87);
+  assert.strictEqual(G.parseBattery(''), null);
+  assert.strictEqual(G.parseBattery('abc'), null);
+});
+
+test('inWindow 判斷半夜時段（含跨午夜）', () => {
+  assert.ok(G.inWindow(T('2026-12-05 03:00'), '00:00', '07:30'));
+  assert.ok(!G.inWindow(T('2026-12-05 07:30'), '00:00', '07:30'));
+  assert.ok(G.inWindow(T('2026-12-05 23:00'), '22:00', '06:00'));
+  assert.ok(!G.inWindow(T('2026-12-05 12:00'), '22:00', '06:00'));
+});
+
+test('addPoint 不重複、依天數與筆數裁切', () => {
+  const now = T('2026-12-20 08:00');
+  let h = [[T('2026-12-01 08:00'), 50]];
+  h = G.addPoint(h, T('2026-12-19 08:00'), 60, now);
+  same(h, [[T('2026-12-19 08:00'), 60]]); // 14 天前的被移除
+  h = G.addPoint(h, T('2026-12-19 08:00'), 61, now);
+  assert.strictEqual(h.length, 1);
+  assert.strictEqual(h[0][1], 61);
+  h = G.addPoint(h, T('2026-12-18 08:00'), 10, now); // 較舊的不加入
+  assert.strictEqual(h.length, 1);
+  let many = [];
+  for (let i = 0; i < 100; i++) many = G.addPoint(many, now - (100 - i) * 60000, 50, now);
+  assert.strictEqual(many.length, 80);
+});
+
+function rec(o) { return Object.assign({ kind: 'student', history: [] }, o); }
+
+test('evaluate：正常、偏低、危險', () => {
+  const now = T('2026-12-05 10:00'), t = T('2026-12-05 09:50');
+  assert.strictEqual(G.evaluate(rec({ bat: 90, t, history: [[t, 90]] }), now).status, 'ok');
+  assert.strictEqual(G.evaluate(rec({ bat: 35, t, history: [[t, 35]] }), now).status, 'low');
+  assert.strictEqual(G.evaluate(rec({ bat: 12, t, history: [[t, 12]] }), now).status, 'danger');
+  assert.strictEqual(G.evaluate(rec({ bat: 20, t, history: [[t, 20]] }), now).status, 'low');
+});
+
+test('evaluate：久未回報優先於電量', () => {
+  const now = T('2026-12-05 10:00');
+  const ev = G.evaluate(rec({ bat: 5, t: T('2026-12-02 03:18') }), now);
+  assert.strictEqual(ev.status, 'stale');
+  assert.ok(!ev.flags.danger);
+  assert.strictEqual(G.evaluate(rec({ bat: null, t: null }), now).status, 'stale');
+});
+
+test('evaluate：半夜沒充飽 → 待查；回升 2% 以上解除；老師機不判斷', () => {
+  const now = T('2026-12-05 08:00');
+  const h = [[T('2026-12-05 02:00'), 70], [T('2026-12-05 06:00'), 69]];
+  const ev = G.evaluate(rec({ bat: 69, t: T('2026-12-05 06:00'), history: h }), now);
+  assert.strictEqual(ev.status, 'check');
+  assert.ok(ev.flags.night);
+  const h2 = h.concat([[T('2026-12-05 07:50'), 72]]);
+  assert.ok(!G.evaluate(rec({ bat: 72, t: T('2026-12-05 07:50'), history: h2 }), now).flags.night);
+  assert.ok(!G.evaluate(rec({ kind: 'teacher', bat: 69, t: T('2026-12-05 06:00'), history: h }), now).flags.night);
+  // 半夜電量 85% 不算
+  const ok = [[T('2026-12-05 02:00'), 85]];
+  assert.strictEqual(G.evaluate(rec({ bat: 85, t: T('2026-12-05 02:00'), history: ok }), now).status, 'ok');
+  // 超過 24 小時前的半夜不算
+  const old = [[T('2026-12-04 02:00'), 60], [T('2026-12-05 09:00'), 60]];
+  assert.ok(!G.evaluate(rec({ bat: 60, t: T('2026-12-05 09:00'), history: old }), T('2026-12-05 09:10')).flags.night);
+});
+
+test('evaluate：連續低電量（2 小時以上都低於 50% 且沒回升）', () => {
+  const now = T('2026-12-05 13:00');
+  const h = [[T('2026-12-05 10:00'), 45], [T('2026-12-05 11:30'), 44], [T('2026-12-05 12:30'), 40]];
+  const ev = G.evaluate(rec({ bat: 40, t: T('2026-12-05 12:30'), history: h }), now);
+  assert.ok(ev.flags.consec);
+  assert.strictEqual(ev.status, 'check');
+  const up = [[T('2026-12-05 10:00'), 30], [T('2026-12-05 12:30'), 40]];
+  assert.ok(!G.evaluate(rec({ bat: 40, t: T('2026-12-05 12:30'), history: up }), now).flags.consec);
+  const short = [[T('2026-12-05 11:00'), 45], [T('2026-12-05 12:30'), 40]];
+  assert.ok(!G.evaluate(rec({ bat: 40, t: T('2026-12-05 12:30'), history: short }), now).flags.consec);
+});
+
+const CARTS = [['A車', 'A車', '學生', 1], ['C車', 'C車', '學生', 3], ['國際教室', '國際教室', '學生', 9], ['ipad 6th', 'iPad 6th', '學生', 10], ['白車', '白車', '學生', 11]]
+  .map(r => ({ label: r[0], name: r[1], kind: 'student', order: r[3] }));
+const EX = ['故障移出', '待報廢'];
+
+test('assignCart：依標籤分車、命名規則取編號、老師機與排除標籤', () => {
+  same(G.assignCart({ name: 'C01S-lres-111eLearning', labels: ['學生機', 'C車', '教育部MDM'] }, CARTS, EX),
+    { cart: 'C車', kind: 'student', slot: '1', excluded: false });
+  same(G.assignCart({ name: 'Atea-lres-111eLearning', labels: ['A車', '教師機'], teacher: true }, CARTS, EX),
+    { cart: 'A車', kind: 'teacher', slot: '師', excluded: false });
+  same(G.assignCart({ name: '113-iPAD10-國際教室005', labels: ['學生機', '國際教室'] }, CARTS, EX),
+    { cart: '國際教室', kind: 'student', slot: '5', excluded: false });
+  same(G.assignCart({ name: 'S54', labels: ['ipad 6th ', '學生機', '待報廢'] }, CARTS, EX),
+    { cart: 'iPad 6th', kind: 'student', slot: '54', excluded: true });
+  // 沒有車標籤 → 依名稱字首
+  assert.strictEqual(G.assignCart({ name: 'A07S-lres-111eLearning', labels: ['學生機'] }, CARTS, EX).cart, 'A車');
+  assert.strictEqual(G.assignCart({ name: 'Z99', labels: [] }, CARTS, EX).cart, '未分車');
+});
+
+test('mergeDevices：新回報加入歷史、舊資料不覆蓋、完整清單移除消失的平板、新回報取消勾選', () => {
+  const opts = (now, full) => ({ source: 'collector', now, full, carts: CARTS, exclude: EX });
+  let recs = G.mergeDevices([], [
+    { name: 'C01S-lres-111eLearning', labels: ['C車'], bat: '0.8', last: '2026-12-05 07:00:00' },
+    { name: 'C02S-lres-111eLearning', labels: ['C車'], bat: '1', last: '2026-12-05 07:00:00' },
+  ], opts(T('2026-12-05 08:00'), true));
+  assert.strictEqual(recs.length, 2);
+  assert.strictEqual(recs[0].bat, 80);
+  recs[0].checkedAt = T('2026-12-05 08:10');
+  // 同一時間的回報：不加歷史、勾選保留
+  recs = G.mergeDevices(recs, [{ name: 'C01S-lres-111eLearning', labels: ['C車'], bat: '0.8', last: '2026-12-05 07:00:00' }], opts(T('2026-12-05 08:15'), false));
+  assert.strictEqual(recs.length, 2);
+  assert.strictEqual(recs.find(r => r.name.startsWith('C01')).history.length, 1);
+  assert.ok(recs.find(r => r.name.startsWith('C01')).checkedAt);
+  // 較舊的 Excel 不覆蓋
+  recs = G.mergeDevices(recs, [{ name: 'C01S-lres-111eLearning', labels: ['C車'], bat: '10%', last: '2026-12-04 07:00:00' }], Object.assign(opts(T('2026-12-05 08:20'), false), { source: 'excel' }));
+  assert.strictEqual(recs.find(r => r.name.startsWith('C01')).bat, 80);
+  assert.strictEqual(recs.find(r => r.name.startsWith('C01')).source, 'collector');
+  // 新回報 → 歷史 +1、勾選取消；完整清單沒有 C02 → 移除
+  recs = G.mergeDevices(recs, [{ name: 'C01S-lres-111eLearning', labels: ['C車'], bat: '0.5', last: '2026-12-05 08:30:00' }], opts(T('2026-12-05 08:35'), true));
+  assert.strictEqual(recs.length, 1);
+  assert.strictEqual(recs[0].history.length, 2);
+  assert.strictEqual(recs[0].checkedAt, null);
+});
+
+test('parseExportRows：找表頭、百分比電量、從標籤文字比對已知標籤', () => {
+  const values = [
+    ['載具管理'],
+    ['標籤', '載具名稱', '產品名稱', '操作系統', '電池', '儲存空間', '最後上線時間', '最後狀態'],
+    ['DEP 學生機 C車 教育部MDM', 'C01S-lres-111eLearning', 'iPad 10.2"', '27.2', '100%', '67%', '2026-12-05 07:02:50', ''],
+    ['ipad 6th 學生機 待報廢', 'S54', 'iPad 6th Gen', '17.7.10', '47%', '', new Date(T('2026-12-04 10:18')), ''],
+    ['', '', '', '', '', '', '', ''],
+  ];
+  const r = G.parseExportRows(values, ['C車', 'ipad 6th', '待報廢', '學生機']);
+  assert.strictEqual(r.error, '');
+  assert.strictEqual(r.devices.length, 2);
+  same(Array.from(r.devices[0].labels).sort(), ['C車', '學生機']);
+  assert.strictEqual(G.parseBattery(r.devices[1].bat), 47);
+  assert.ok(G.parseExportRows([['名稱', '電池']], []).error);
+  assert.ok(G.parseExportRows([['載具名稱', '產品名稱']], []).error.indexOf('電池') >= 0);
+});
+
+// ---------- 整合：試算表、收集器、通知、過期備案 ----------
+function setupSheets() {
+  const s = ss.insertSheet(G.SHEET_SETTINGS);
+  s.getRange(1, 1, 1, 3).setValues([['設定', '值', '說明']]);
+  s.getRange(2, 1, G.SETTING_DEFS.length, 3).setValues(G.SETTING_DEFS.map(r => r.slice()));
+  const c = ss.insertSheet(G.SHEET_CARTS);
+  c.getRange(1, 1, 1, 4).setValues([['標籤', '顯示名稱', '類型', '排序']]);
+  c.getRange(2, 1, G.DEFAULT_CARTS.length, 4).setValues(G.DEFAULT_CARTS.map(r => r.slice()));
+  ss.insertSheet(G.SHEET_STATUS).getRange(1, 1, 1, G.STATUS_HEADERS.length).setValues([G.STATUS_HEADERS.slice()]);
+  ss.insertSheet(G.SHEET_LOG).getRange(1, 1, 1, 5).setValues([['時間', '來源', '台數', '結果', '說明']]);
+  G.setSetting_('收集密鑰', 'secret');
+  G.setSetting_('通知信箱', 'admin@example.edu.tw');
+}
+const post = body => JSON.parse(G.doPost({ postData: { contents: JSON.stringify(body) } }).s);
+const dev = (name, labels, bat, last, teacher) => ({ name, labels, bat, last, os: '27.2', model: 'iPad', teacher: !!teacher });
+// 收集器每次都送完整清單：fleet 記住每台最新資料，send() 更新後整批送出
+const fleet = {};
+const send = list => { list.forEach(d => { fleet[d.name] = d; }); return post({ token: 'secret', type: 'devices', devices: Object.values(fleet) }); };
+
+test('doPost：密鑰錯誤拒絕、正確寫入平板狀態', () => {
+  setupSheets();
+  assert.strictEqual(post({ token: 'x', type: 'devices', devices: [dev('A01S-lres-111eLearning', ['A車'], '1', '2026-12-05 07:50:00')] }).ok, false);
+  clock = T('2026-12-05 08:00');
+  const r = send([
+    dev('A01S-lres-111eLearning', ['A車', '學生機'], '1', '2026-12-05 07:50:00'),
+    dev('A02S-lres-111eLearning', ['A車', '學生機'], '0.15', '2026-12-05 07:50:00'),
+    dev('Atea-lres-111eLearning', ['A車', '教師機'], '0.3', '2026-12-05 07:40:00', true),
+    dev('S54', ['ipad 6th', '待報廢'], '0.1', '2026-12-05 07:40:00'),
+  ]);
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.count, 4);
+  const recs = G.readRecords_();
+  assert.strictEqual(recs.length, 4);
+  const a2 = recs.find(x => x.name.startsWith('A02'));
+  assert.strictEqual(a2.bat, 15);
+  assert.strictEqual(a2.cart, 'A車');
+  assert.strictEqual(a2.slot, '2');
+  assert.strictEqual(sheets[G.SHEET_STATUS].get(2, 10) !== '', true);
+  assert.strictEqual(props.LAST_SOURCE, 'collector');
+});
+
+test('通知：新的危險平板寄一封；同樣問題不重複寄；排除標籤不寄', () => {
+  assert.strictEqual(mails.length, 1);
+  assert.ok(mails[0].subject.indexOf('1 台') >= 0, mails[0].subject);
+  assert.ok(mails[0].body.indexOf('A車 2 號') >= 0);
+  assert.ok(mails[0].body.indexOf('S54') < 0);
+  clock = T('2026-12-05 08:15');
+  send([dev('A02S-lres-111eLearning', ['A車'], '0.14', '2026-12-05 08:10:00')]);
+  assert.strictEqual(mails.length, 1);
+});
+
+test('通知：時段外不寄，進入時段後補寄', () => {
+  clock = T('2026-12-05 22:00');
+  send([dev('A01S-lres-111eLearning', ['A車'], '0.05', '2026-12-05 21:55:00')]);
+  assert.strictEqual(mails.length, 1);
+  clock = T('2026-12-06 07:05');
+  send([dev('A01S-lres-111eLearning', ['A車'], '0.05', '2026-12-06 07:00:00')]);
+  assert.strictEqual(mails.length, 2);
+  assert.ok(mails[1].body.indexOf('A車 1 號') >= 0);
+});
+
+test('儀表板資料與勾選：勾選後有新回報自動取消', () => {
+  clock = T('2026-12-06 07:10');
+  const d = G.dashboardData_();
+  assert.strictEqual(d.devices.length, 4);
+  assert.ok(d.carts.indexOf('A車') === 0);
+  assert.strictEqual(d.devices.find(x => x.name === 'S54').status, 'excluded');
+  G.setChecked_('A01S-lres-111eLearning', true);
+  assert.ok(G.dashboardData_().devices.find(x => x.name.startsWith('A01')).checked);
+  clock = T('2026-12-06 07:40');
+  send([dev('A01S-lres-111eLearning', ['A車'], '0.9', '2026-12-06 07:35:00')]);
+  assert.ok(!G.dashboardData_().devices.find(x => x.name.startsWith('A01')).checked);
+});
+
+test('過期：收集器停止 60 分鐘 → 請重新登入；再 24 小時 → 改用手動匯出；恢復 → 寄已恢復', () => {
+  const n0 = mails.length;
+  clock = T('2026-12-06 08:20'); G.checkHealth_(clock);
+  assert.strictEqual(mails.length, n0);
+  clock = T('2026-12-06 08:45'); G.checkHealth_(clock);
+  assert.strictEqual(mails.length, n0 + 1);
+  assert.ok(mails[n0].subject.indexOf('重新登入') >= 0);
+  assert.strictEqual(props.HEALTH_STATE, 'expired');
+  clock = T('2026-12-07 08:00'); G.checkHealth_(clock);
+  assert.strictEqual(mails.length, n0 + 1);
+  clock = T('2026-12-07 09:00'); G.checkHealth_(clock);
+  assert.strictEqual(mails.length, n0 + 2);
+  assert.ok(mails[n0 + 1].subject.indexOf('手動匯出') >= 0);
+  assert.ok(mails[n0 + 1].body.indexOf('drive.google.com') >= 0);
+  assert.strictEqual(G.dashboardData_().health, 'fallback');
+  // 備案期間手動匯入不影響健康狀態
+  G.ingest_([dev('A01S-lres-111eLearning', ['A車'], '80%', '2026-12-07 08:30:00')], 'excel', { full: false, note: 'x.xlsx' });
+  assert.strictEqual(props.HEALTH_STATE, 'fallback');
+  assert.strictEqual(G.dashboardData_().lastSource, 'excel');
+  clock = T('2026-12-07 10:00');
+  send([dev('A01S-lres-111eLearning', ['A車'], '0.9', '2026-12-07 09:55:00')]);
+  assert.strictEqual(props.HEALTH_STATE, 'ok');
+  assert.ok(mails[mails.length - 1].subject.indexOf('已恢復') >= 0);
+});
+
+test('收集器回報已登出：立刻寄重新登入通知，且只寄一次', () => {
+  const n0 = mails.length;
+  clock = T('2026-12-07 10:20');
+  assert.strictEqual(post({ token: 'secret', type: 'status', loggedIn: false }).ok, true);
+  assert.strictEqual(mails.length, n0 + 1);
+  assert.ok(mails[n0].body.indexOf('已登出') >= 0);
+  post({ token: 'secret', type: 'status', loggedIn: false });
+  clock = T('2026-12-07 11:30'); G.checkHealth_(clock);
+  assert.strictEqual(mails.length, n0 + 1);
+  assert.ok(G.dashboardData_().loginLostAt);
+});
+
+test('recompute：改了充電車設定後重新分組', () => {
+  const c = sheets[G.SHEET_CARTS];
+  c.set(2, 2, 'A 車（一年級）');
+  G.recompute_();
+  assert.ok(G.readRecords_().filter(r => r.name.startsWith('A')).every(r => r.cart === 'A 車（一年級）'));
+});
+
+console.log('\n' + passed + ' tests passed' + (process.exitCode ? ', some FAILED' : ''));
