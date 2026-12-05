@@ -1,6 +1,6 @@
 // Config.gs — 版本、試算表分頁、設定讀取、初始化與選單
 
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.0.1';
 
 const SHEET_SETTINGS = '設定';
 const SHEET_CARTS = '充電車';
@@ -26,6 +26,7 @@ const SETTING_DEFS = [
   ['排除標籤', '故障移出,待報廢', '有這些標籤的平板不列入巡檢，逗號分隔'],
   ['匯入資料夾ID', '', '初始化時自動建立；把 SudoMDM 匯出的 Excel 放進這個資料夾'],
   ['收集密鑰', '', '初始化時自動產生；填到 Tampermonkey 收集腳本'],
+  ['網頁網址', '', '儀表板正式部署網址（結尾 /exec，例如 https://script.google.com/a/macros/學校網域/s/部署ID/exec）；收集腳本與通知信都用這個網址'],
 ];
 
 // [標籤, 顯示名稱, 類型, 排序]
@@ -166,12 +167,18 @@ function menuSetup() {
     SpreadsheetApp.getUi().ButtonSet.OK);
 }
 
+// The web app URL. ScriptApp.getService().getUrl() can point at a URL that does not open
+// (seen with clasp deployments), so the 網頁網址 setting wins when it is filled in.
+function webUrl_() {
+  return String(readSettings_()['網頁網址'] || '').trim() || ScriptApp.getService().getUrl() || '';
+}
+
 function menuCollectorInfo() {
   const cfg = readSettings_();
-  const url = ScriptApp.getService().getUrl() || '（尚未部署網頁應用程式）';
+  const url = webUrl_() || '（尚未部署網頁應用程式）';
   SpreadsheetApp.getUi().alert('收集器設定',
     '在 Tampermonkey 選單「設定 GAS 網址與密鑰」填入：\n\n網址：\n' + url + '\n\n密鑰：\n' + (cfg['收集密鑰'] || '（請先執行初始化）') +
-    '\n\n網址必須是正式部署（結尾 /exec）的網址。',
+    '\n\n網址必須是正式部署（結尾 /exec）的網址；請先在「設定」的「網頁網址」填入部署網址。',
     SpreadsheetApp.getUi().ButtonSet.OK);
 }
 
@@ -189,7 +196,7 @@ function menuTestMail() {
   const cfg = readSettings_();
   const to = splitList_(cfg['通知信箱']).join(',');
   if (!to) { SpreadsheetApp.getUi().alert('請先在「設定」填通知信箱。'); return; }
-  MailApp.sendEmail({ to: to, subject: '[iPad 電量] 測試信', body: '這是 iPad 電量監控站的測試信。\n儀表板：' + (ScriptApp.getService().getUrl() || '') });
+  MailApp.sendEmail({ to: to, subject: '[iPad 電量] 測試信', body: '這是 iPad 電量監控站的測試信。\n儀表板：' + webUrl_() });
   SpreadsheetApp.getUi().alert('已寄出測試信到 ' + to);
 }
 

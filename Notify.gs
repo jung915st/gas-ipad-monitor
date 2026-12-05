@@ -1,7 +1,7 @@
 // Notify.gs — Email 通知：新出現的電量問題、收集器停止（登入過期）、改用手動匯出
 
 function mailTo_(cfg) { return splitList_(cfg['通知信箱']).join(','); }
-function dashUrl_() { return ScriptApp.getService().getUrl() || ''; }
+function dashUrl_() { return webUrl_(); }
 
 function inNotifyHours_(cfg, now) {
   const r = range_(cfg['通知時段'], ['07:00', '17:00']);
