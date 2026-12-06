@@ -68,7 +68,11 @@ function checkHealth_(now) {
 function collectorLoggedOut_(now) {
   const props = PropertiesService.getScriptProperties();
   const p = props.getProperties();
-  if (!p.LOGIN_LOST_AT) props.setProperty('LOGIN_LOST_AT', String(now));
+  if (!p.LOGIN_LOST_AT) {
+    props.setProperty('LOGIN_LOST_AT', String(now));
+    // 記在接收紀錄，方便看出 SudoMDM 登入能維持多久
+    logIngest_('收集器', 0, false, 'SudoMDM 已登出' + (p.LAST_COLLECTOR_AT ? '（上次成功 ' + fmtTime(+p.LAST_COLLECTOR_AT) + '）' : ''));
+  }
   if ((p.HEALTH_STATE || 'ok') === 'ok' && p.LAST_COLLECTOR_AT) {
     sendExpired_(readSettings_(), +p.LAST_COLLECTOR_AT, '收集器回報 SudoMDM 已登出。');
     props.setProperties({ HEALTH_STATE: 'expired', HEALTH_SINCE: String(now) });

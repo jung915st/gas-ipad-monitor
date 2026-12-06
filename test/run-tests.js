@@ -342,6 +342,10 @@ test('收集器回報已登出：立刻寄重新登入通知，且只寄一次',
   clock = T('2026-12-07 11:30'); G.checkHealth_(clock);
   assert.strictEqual(mails.length, n0 + 1);
   assert.ok(G.dashboardData_().loginLostAt);
+  const log = sheets[G.SHEET_LOG];
+  const logouts = [];
+  for (let r = 2; r <= log.getLastRow(); r++) if (String(log.get(r, 5)).indexOf('SudoMDM 已登出') === 0) logouts.push(r);
+  assert.strictEqual(logouts.length, 1);
 });
 
 test('recompute：改了充電車設定後重新分組', () => {

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SudoMDM iPad 電量收集器
 // @namespace    https://github.com/jung915st/gas-ipad-monitor
-// @version      1.0.0
+// @version      1.1.0
 // @description  在已登入的 SudoMDM 後台，每 15 分鐘讀取全部 iPad 的電量與回報時間，送到學校的 Google Apps Script 儀表板
 // @match        https://www.sudomdm.com/admin/v5/*
 // @grant        GM_xmlhttpRequest
@@ -10,6 +10,8 @@
 // @grant        GM_registerMenuCommand
 // @connect      script.google.com
 // @connect      script.googleusercontent.com
+// @downloadURL  https://raw.githubusercontent.com/jung915st/gas-ipad-monitor/main/collector/sudomdm-collector.user.js
+// @updateURL    https://raw.githubusercontent.com/jung915st/gas-ipad-monitor/main/collector/sudomdm-collector.user.js
 // @run-at       document-idle
 // @noframes
 // ==/UserScript==
@@ -21,11 +23,14 @@
 //   不送學生姓名、序號、IP、Wi-Fi MAC、經緯度。
 // - 網址與密鑰存在 Tampermonkey 裡（選單「設定 GAS 網址與密鑰」），不寫在程式裡。
 // - 開好幾個 SudoMDM 分頁時，只有一個會送資料（10 分鐘內不重複）。
+// - 保持登入：後台的查詢功能不會延長 SudoMDM 的登入時效（實測約 2.5～3 小時就被登出），
+//   所以每 5 分鐘另外讀一次後台首頁（不會改變畫面），讓伺服器知道這個登入還在使用。
 
 (function () {
   'use strict';
 
-  const VERSION = '1.0.0';
+  const VERSION = '1.1.0';
+  const KEEPALIVE_MIN = 5;
   const INTERVAL_MIN = 15;
   const MIN_GAP_MIN = 10;
   const PAGE_SIZE = 500;
@@ -174,6 +179,7 @@
     if (!force && Date.now() - lastRun < MIN_GAP_MIN * 60000) return; // 其他分頁剛送過
     GM_setValue('lastRunAt', Date.now());
     try {
+      if (!(await keepAlive())) throw new Error('logged-out');
       installBridge();
       const devices = await collect();
       const r = await post({ type: 'devices', collectedAt: new Date().toISOString(), devices: devices });
@@ -190,6 +196,21 @@
     }
   }
 
+  // ---------- 保持登入：讀一次後台首頁（等於重新開啟頁面，但畫面不動）----------
+  async function keepAlive() {
+    if (onLoginPage()) return true;
+    try {
+      const r = await fetch('/admin/v5/', { credentials: 'same-origin', cache: 'no-store' });
+      const t = await r.text();
+      const out = /login\.php/i.test(r.url) || /type=["']?password/i.test(t);
+      GM_setValue('lastKeepAliveAt', Date.now());
+      return !out;
+    } catch (e) {
+      return true; // 網路暫時不通，交給下一輪
+    }
+  }
+
   setTimeout(() => run(false), 20 * 1000);
+  setInterval(() => keepAlive(), KEEPALIVE_MIN * 60000);
   setInterval(() => run(false), INTERVAL_MIN * 60000);
 })();
