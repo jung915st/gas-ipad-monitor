@@ -1,6 +1,6 @@
 // Config.gs — 版本、試算表分頁、設定讀取、初始化與選單
 
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.2.0';
 
 const SHEET_SETTINGS = '設定';
 const SHEET_CARTS = '充電車';

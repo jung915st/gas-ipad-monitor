@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SudoMDM iPad 電量收集器
 // @namespace    https://github.com/jung915st/gas-ipad-monitor
-// @version      1.1.0
+// @version      1.2.0
 // @description  在已登入的 SudoMDM 後台，每 15 分鐘讀取全部 iPad 的電量與回報時間，送到學校的 Google Apps Script 儀表板
 // @match        https://www.sudomdm.com/admin/v5/*
 // @grant        GM_xmlhttpRequest
@@ -23,14 +23,14 @@
 //   不送學生姓名、序號、IP、Wi-Fi MAC、經緯度。
 // - 網址與密鑰存在 Tampermonkey 裡（選單「設定 GAS 網址與密鑰」），不寫在程式裡。
 // - 開好幾個 SudoMDM 分頁時，只有一個會送資料（10 分鐘內不重複）。
-// - 保持登入：後台的查詢功能不會延長 SudoMDM 的登入時效（實測約 2.5～3 小時就被登出），
-//   所以每 5 分鐘另外讀一次後台首頁（不會改變畫面），讓伺服器知道這個登入還在使用。
+// - 保持登入：後台的查詢功能、背景讀取首頁都不會延長 SudoMDM 的登入（實測約 2～3 小時被登出），
+//   整頁重新整理（F5）才有效，所以已登入時每 30 分鐘自動重新整理一次（選單可改間隔，0 = 關閉）。
 
 (function () {
   'use strict';
 
-  const VERSION = '1.1.0';
-  const KEEPALIVE_MIN = 5;
+  const VERSION = '1.2.0';
+  const DEFAULT_RELOAD_MIN = 30;
   const INTERVAL_MIN = 15;
   const MIN_GAP_MIN = 10;
   const PAGE_SIZE = 500;
@@ -51,6 +51,18 @@
     run(true);
   });
   GM_registerMenuCommand('立即送出一次', () => run(true));
+  GM_registerMenuCommand('設定自動重新整理間隔', () => {
+    const v = prompt('已登入時每幾分鐘重新整理一次頁面（保持 SudoMDM 登入）。0 = 不自動重新整理', String(reloadMin()));
+    if (v === null) return;
+    const n = Math.max(0, Math.round(Number(v)));
+    if (!isFinite(n)) return;
+    GM_setValue('reloadMin', n);
+    scheduleReload();
+  });
+  function reloadMin() {
+    const n = Number(GM_getValue('reloadMin', DEFAULT_RELOAD_MIN));
+    return isFinite(n) && n >= 0 ? n : DEFAULT_RELOAD_MIN;
+  }
 
   // ---------- 右下角狀態小標籤 ----------
   let badge;
@@ -164,6 +176,7 @@
   }
 
   let lastLogoutReport = 0;
+  let busy = false;
   async function run(force) {
     const c = cfg();
     if (!c.url || !c.token) { show('請在 Tampermonkey 選單設定 GAS 網址與密鑰', false); return; }
@@ -178,12 +191,13 @@
     const lastRun = +GM_getValue('lastRunAt', 0);
     if (!force && Date.now() - lastRun < MIN_GAP_MIN * 60000) return; // 其他分頁剛送過
     GM_setValue('lastRunAt', Date.now());
+    busy = true;
     try {
       if (!(await keepAlive())) throw new Error('logged-out');
       installBridge();
       const devices = await collect();
       const r = await post({ type: 'devices', collectedAt: new Date().toISOString(), devices: devices });
-      show(hm(new Date()) + ' 已送出 ' + devices.length + ' 台', true);
+      show(hm(new Date()) + ' 已送出 ' + devices.length + ' 台' + (reloadMin() ? '（每 ' + reloadMin() + ' 分重新整理）' : ''), true);
       GM_setValue('lastOkAt', Date.now());
       return r;
     } catch (e) {
@@ -193,10 +207,12 @@
       } else {
         show(hm(new Date()) + ' 失敗：' + e.message, false);
       }
+    } finally {
+      busy = false;
     }
   }
 
-  // ---------- 保持登入：讀一次後台首頁（等於重新開啟頁面，但畫面不動）----------
+  // ---------- 送資料前確認仍在登入（讀一次後台首頁，被導到登入頁就是已登出）----------
   async function keepAlive() {
     if (onLoginPage()) return true;
     try {
@@ -210,7 +226,21 @@
     }
   }
 
+  // ---------- 定時重新整理（F5）：只在已登入、沒有正在送資料時 ----------
+  let reloadTimer = null;
+  function scheduleReload() {
+    if (reloadTimer) clearTimeout(reloadTimer);
+    reloadTimer = null;
+    const min = reloadMin();
+    if (!min || onLoginPage()) return;
+    reloadTimer = setTimeout(function tryReload() {
+      if (busy) { reloadTimer = setTimeout(tryReload, 60000); return; }
+      if (onLoginPage()) return;
+      location.reload();
+    }, min * 60000);
+  }
+
   setTimeout(() => run(false), 20 * 1000);
-  setInterval(() => keepAlive(), KEEPALIVE_MIN * 60000);
+  scheduleReload();
   setInterval(() => run(false), INTERVAL_MIN * 60000);
 })();
