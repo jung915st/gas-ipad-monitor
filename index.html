@@ -31,6 +31,8 @@
     .card h2 .opts { margin-left:auto; font-size:.85rem; font-weight:400; color:var(--quiet); display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
     .task { display:flex; align-items:center; gap:10px; padding:8px 4px; border-bottom:1px solid var(--line); }
     .task:last-child { border-bottom:0; }
+    .taskcart { font-weight:700; font-size:.92rem; padding:10px 4px 4px; border-bottom:2px solid var(--line); color:var(--main); }
+    .taskcart small { font-weight:400; color:var(--quiet); margin-left:8px; }
     .task input { width:18px; height:18px; }
     .task.done { opacity:.5; }
     .task .who { font-weight:600; min-width:110px; }
@@ -139,7 +141,9 @@
         </span>
       </h2>
       <div v-if="!tasks.length" class="empty">目前沒有需要檢查的平板。</div>
-      <div v-for="x in tasks" :key="x.name" class="task" :class="['s-' + x.status, { done: x.checked }]">
+      <template v-for="(x, i) in tasks" :key="x.name">
+      <div v-if="newCart(i)" class="taskcart">{{ x.cart }}<small>{{ tasks.filter(y => y.cart === x.cart).length }} 台</small></div>
+      <div class="task" :class="['s-' + x.status, { done: x.checked }]">
         <input type="checkbox" :checked="x.checked" @change="toggle(x, $event.target.checked)" title="已到充電車確認">
         <span class="pill">{{ label(x.status) }}</span>
         <span class="who">{{ x.cart }} {{ x.slot }}{{ x.slot && x.slot !== '師' ? ' 號' : '' }}</span>
@@ -147,6 +151,7 @@
         <span class="pct" :style="{ color: 'var(--c)' }">{{ x.bat === null ? '—' : x.bat + '%' }}</span>
         <span class="when">{{ ago(x.t) }}</span>
       </div>
+      </template>
       <p class="no-print" style="font-size:.82rem;color:var(--quiet);margin:8px 0 0">勾選表示已到充電車確認過；平板回報新的電量後，勾選會自動取消。</p>
     </section>
 
@@ -251,7 +256,7 @@ createApp({
     tasks() {
       return this.active
         .filter(x => this.needs(x) && (this.withTeacher || x.kind !== 'teacher') && !(this.hideChecked && x.checked))
-        .sort(this.urgency);
+        .sort((a, b) => this.cartRank(a.cart) - this.cartRank(b.cart) || a.cart.localeCompare(b.cart) || this.bySlot(a, b));
     },
     staleList() { return this.active.filter(x => x.status === 'stale').sort((a, b) => (a.t || 0) - (b.t || 0)); },
     cartList() {
@@ -278,6 +283,9 @@ createApp({
       google.script.run.withFailureHandler(e => { x.checked = !checked; alert('儲存失敗：' + ((e && e.message) || e)); })
         .setChecked(x.name, checked);
     },
+    // 充電車順序依「充電車」分頁的排序；不在清單裡的（例如未分車）排最後
+    cartRank(n) { const i = this.d.carts.indexOf(n); return i < 0 ? 999 : i; },
+    newCart(i) { return i === 0 || this.tasks[i - 1].cart !== this.tasks[i].cart; },
     needs(x) { return x.status === 'danger' || x.status === 'check' || x.status === 'low'; },
     count(s) { return this.active.filter(x => x.status === s).length; },
     label(s) { return LABEL[s] || s; },
