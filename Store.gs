@@ -207,9 +207,14 @@ function calibrateHomes_() {
     const n = sh.getLastRow() - 1;
     const names = n > 0 ? sh.getRange(2, 1, n, 1).getValues().map(r => String(r[0]).trim()) : [];
     const done = [], skipped = [];
+    const wifi = readWifi_(), apRoom = readApRooms_();
     readCarts_().forEach(c => {
       if (!c.home) return;
-      const pos = cartPosition(records.filter(r => r.cart === c.name && !r.excluded), geo);
+      const mine = records.filter(r => r.cart === c.name && !r.excluded);
+      // Wi-Fi 顯示車不在預定位置 → 不校正，免得把別處的座標記成預定位置
+      const wf = cartWifi(mine.map(r => ({ name: r.name, w: wifi[r.mac] || null })), apRoom, c.home);
+      if (wf.status === 'away') { skipped.push(c.name + '（Wi-Fi 顯示在 ' + wf.room + '）'); return; }
+      const pos = cartPosition(mine, geo);
       if (!pos.center) { skipped.push(c.name + '（座標不足）'); return; }
       const row = [c.home, pos.center[0], pos.center[1], '校正：' + c.name + '（' + pos.inliers + ' 台）', fmtTime(Date.now())];
       const i = names.indexOf(c.home);

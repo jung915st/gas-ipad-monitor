@@ -487,8 +487,13 @@ test('AirWave 匯入：AP 對照 + 用戶端 → 儀表板 Wi-Fi 推算', () => 
   assert.strictEqual(pb.wifi.n, 3);
   assert.strictEqual(pb.wifi.of, 4);
   assert.strictEqual(pb.wifi.status, 'away'); // 預定位置是 C204
+  // Wi-Fi 顯示不在預定位置時，校正會跳過這台車
+  const cal = G.calibrateHomes_();
+  assert.strictEqual(cal.done.length, 0);
+  assert.ok(cal.skipped[0].indexOf('D321電腦教室') >= 0, cal.skipped[0]);
   G.setCartHome_('B車', 'D321');
   assert.strictEqual(G.dashboardData_().positions.find(p => p.cart === 'B車').wifi.status, 'home');
+  assert.strictEqual(G.calibrateHomes_().done.length, 1);
   assert.ok(G.dashboardData_().wifiAt);
 });
 
