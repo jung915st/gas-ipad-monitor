@@ -1,6 +1,6 @@
 // Config.gs — 版本、試算表分頁、設定讀取、初始化與選單
 
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.4.0';
 
 const SHEET_SETTINGS = '設定';
 const SHEET_CARTS = '充電車';
@@ -9,6 +9,10 @@ const SHEET_LOG = '接收紀錄';
 const SHEET_REFS = '位置參考點';
 const CART_HOME_HEADER = '預定位置（教室）';
 const REF_HEADERS = ['位置', '緯度', '經度', '來源', '更新時間'];
+const SHEET_APS = 'AP 對照';
+const SHEET_WIFI = 'Wi-Fi 連線';
+const AP_HEADERS = ['AP 名稱', '註釋（AirWave）', '教室'];
+const WIFI_HEADERS = ['平板', 'Wi-Fi MAC', 'AP', '教室', '關聯時間'];
 const LOG_MAX_ROWS = 500;
 const IMPORT_FOLDER_NAME = 'iPad 電量匯入（SudoMDM Excel）';
 const IMPORTED_SUBFOLDER = '已匯入';
@@ -107,6 +111,44 @@ function readRefs_() {
   return sh.getRange(2, 1, sh.getLastRow() - 1, 5).getValues()
     .map(r => ({ name: String(r[0]).trim(), g: parseLatLng(r[1], r[2]), source: String(r[3]), at: r[4] }))
     .filter(r => r.name && r.g);
+}
+
+// AP 對照：{ AP名稱: 教室 }
+function readApRooms_() {
+  const sh = sheet_(SHEET_APS);
+  const out = {};
+  if (!sh || sh.getLastRow() < 2) return out;
+  sh.getRange(2, 1, sh.getLastRow() - 1, 3).getValues().forEach(r => {
+    const ap = String(r[0]).trim();
+    if (ap) out[ap] = String(r[2]).trim() || roomFromNote(r[1]);
+  });
+  return out;
+}
+
+// Wi-Fi 連線：{ mac: { ap, t } }
+function readWifi_() {
+  const sh = sheet_(SHEET_WIFI);
+  const out = {};
+  if (!sh || sh.getLastRow() < 2) return out;
+  sh.getRange(2, 1, sh.getLastRow() - 1, 5).getValues().forEach(r => {
+    const mac = normMac(r[1]);
+    if (mac) out[mac] = { ap: String(r[2]).trim(), t: toMs(r[4]) };
+  });
+  return out;
+}
+
+function replaceSheet_(name, headers, rows) {
+  let sh = sheet_(name);
+  if (!sh) { sh = ss_().insertSheet(name); sh.setFrozenRows(1); }
+  const old = sh.getLastRow();
+  if (old > 0) sh.getRange(1, 1, old, headers.length).clearContent();
+  sh.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold');
+  if (rows.length) {
+    const rg = sh.getRange(2, 1, rows.length, headers.length);
+    rg.setNumberFormat('@');
+    rg.setValues(rows);
+  }
+  return sh;
 }
 
 function geoFromSettings_(cfg) {

@@ -201,7 +201,7 @@ function normalizeIncoming(d) {
     model: String((d && d.model) || ''),
     teacher: !!(d && d.teacher),
     g: parseLatLng(d && d.lat, d && d.lng),
-    mac: String((d && d.mac) || '').trim().toLowerCase(),
+    mac: normMac(d && d.mac),
   };
 }
 
@@ -316,6 +316,95 @@ function locateCart(pos, home, refs, opt) {
   return out;
 }
 
+// ---------- AirWave（Wi-Fi 連線的 AP → 教室）----------
+
+const DEFAULT_WIFI = { windowHours: 24 };
+
+function normMac(v) {
+  const h = String(v || '').toLowerCase().replace(/[^0-9a-f]/g, '');
+  return h.length === 12 ? h : '';
+}
+
+// AirWave 時間「12/19/26, 10:27 AM」（臺北時間）→ ms
+function parseAwTime(v) {
+  if (Object.prototype.toString.call(v) === '[object Date]') return toMs(v);
+  const m = String(v || '').trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4}),?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AP]M)?$/i);
+  if (!m) return toMs(v);
+  let h = +m[4];
+  if (m[7]) { const pm = m[7].toUpperCase() === 'PM'; if (h === 12) h = pm ? 12 : 0; else if (pm) h += 12; }
+  const y = m[3].length === 2 ? 2000 + +m[3] : +m[3];
+  const pad = n => String(n).padStart(2, '0');
+  return toMs(y + '-' + pad(m[1]) + '-' + pad(m[2]) + ' ' + pad(h) + ':' + m[5] + ':' + (m[6] || '00'));
+}
+
+// 教室代號：「勤學樓-東-C204」→ C204；「D321電腦教室」→ D321；沒有代號就整段
+function roomCode(v) {
+  const s = String(v || '').trim();
+  const m = s.match(/[A-Za-z]\d{3}/);
+  return m ? m[0].toUpperCase() : s;
+}
+// AP 註釋「棟-方位-教室」→ 最後一段
+function roomFromNote(note) {
+  const parts = String(note || '').split(/[-－]/).map(x => x.trim()).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : '';
+}
+function sameRoom(a, b) { return !!a && !!b && roomCode(a) === roomCode(b); }
+
+function findHeader_(rows, need) {
+  for (let i = 0; i < Math.min(rows.length, 10); i++) {
+    const h = rows[i].map(c => String(c).trim());
+    if (need.every(n => h.indexOf(n) >= 0)) return { i: i, col: n => h.indexOf(n) };
+  }
+  return null;
+}
+
+// AirWave 匯出檔：用戶端清單 → { kind:'clients', clients:[{ mac, ap, t }] }；AP 清單 → { kind:'aps', aps:[{ ap, note, room }] }；都不是 → null
+function parseAirwave(values) {
+  const rows = values || [];
+  let h = findHeader_(rows, ['MAC 地址', '裝置', '關聯時間']);
+  if (h) {
+    const out = [];
+    rows.slice(h.i + 1).forEach(r => {
+      const mac = normMac(r[h.col('MAC 地址')]);
+      const ap = String(r[h.col('裝置')] || '').trim();
+      if (mac && ap) out.push({ mac: mac, ap: ap, t: parseAwTime(r[h.col('關聯時間')]) });
+    });
+    return { kind: 'clients', clients: out };
+  }
+  h = findHeader_(rows, ['裝置', '註釋']);
+  if (h) {
+    const out = [];
+    rows.slice(h.i + 1).forEach(r => {
+      const ap = String(r[h.col('裝置')] || '').trim();
+      const note = String(r[h.col('註釋')] || '').trim();
+      if (ap) out.push({ ap: ap, note: note, room: roomFromNote(note) });
+    });
+    return { kind: 'aps', aps: out };
+  }
+  return null;
+}
+
+// 一台車的平板 → Wi-Fi 推算教室（多數決）
+// devices: [{ name, w:{ ap, t } }]；apRoom: { AP名稱: 教室 }
+// 只採用跟這台車最新一筆連線相差 windowHours 內的紀錄（舊的連線不代表現在位置）
+function cartWifi(devices, apRoom, home, opt) {
+  const o = Object.assign({}, DEFAULT_WIFI, opt || {});
+  const pts = (devices || []).filter(d => d.w && d.w.ap);
+  if (!pts.length) return { status: 'none', room: '', n: 0, of: 0, at: null, others: [] };
+  const latest = Math.max.apply(null, pts.map(d => d.w.t || 0));
+  const use = pts.filter(d => !latest || (d.w.t && latest - d.w.t <= o.windowHours * 3600000));
+  const cnt = {};
+  use.forEach(d => { const r = (apRoom || {})[d.w.ap] || d.w.ap; cnt[r] = (cnt[r] || 0) + 1; });
+  const rank = Object.keys(cnt).map(k => ({ room: k, n: cnt[k] })).sort((a, b) => b.n - a.n || a.room.localeCompare(b.room));
+  const top = rank[0];
+  const h = String(home || '').trim();
+  return {
+    status: !h ? 'nohome' : sameRoom(h, top.room) ? 'home' : 'away',
+    room: top.room, n: top.n, of: use.length, at: latest || null,
+    others: rank.slice(1, 4),
+  };
+}
+
 // 依緊急程度排序：先狀態，再電量由低到高，再名稱
 function compareUrgency(a, b) {
   const d = STATUS_ORDER[a.status] - STATUS_ORDER[b.status];
@@ -368,5 +457,6 @@ function parseExportRows(values, knownLabels) {
 if (typeof module !== 'undefined') {
   module.exports = { DEFAULT_RULES, STATUS_LABEL, toMs, fmtTime, localMinuteOfDay, inWindow, parseBattery, addPoint,
     evaluate, needsCheck, isAlert, assignCart, normalizeIncoming, mergeDevices, compareUrgency, parseExportRows,
-    parseLatLng, distM, cartPosition, locateCart, DEFAULT_GEO };
+    parseLatLng, distM, cartPosition, locateCart, DEFAULT_GEO,
+    normMac, parseAwTime, roomCode, roomFromNote, sameRoom, parseAirwave, cartWifi, DEFAULT_WIFI };
 }

@@ -75,7 +75,7 @@ const files = fs.readdirSync(dir).filter(f => f.endsWith('.gs')).sort((a, b) => 
 const src = files.map(f => fs.readFileSync(path.join(dir, f), 'utf8')).join('\n;\n') +
   '\n;this.__x = { DEFAULT_RULES, toMs, fmtTime, inWindow, parseBattery, addPoint, evaluate, assignCart, mergeDevices, parseExportRows,' +
   ' readSettings_, setSetting_, ingest_, readRecords_, dashboardData_, setChecked_, doPost, checkHealth_, notifyProblems_, recompute_,' +
-  ' setCartHome_, calibrateHomes_, readRefs_, distM, cartPosition, locateCart, parseLatLng, SHEET_REFS,' +
+  ' setCartHome_, calibrateHomes_, importAirwave_, readWifi_, readApRooms_, parseAirwave, cartWifi, roomCode, SHEET_WIFI, SHEET_APS, readRefs_, distM, cartPosition, locateCart, parseLatLng, SHEET_REFS,' +
   ' SETTING_DEFS, DEFAULT_CARTS, STATUS_HEADERS, SHEET_SETTINGS, SHEET_CARTS, SHEET_STATUS, SHEET_LOG };';
 vm.runInContext(src, ctx, { filename: 'all.gs' });
 const G = ctx.__x;
@@ -274,6 +274,35 @@ test('位置：跟預定位置、參考點比較', () => {
   assert.strictEqual(G.locateCart({ center: null }, 'C204', refs).status, 'unknown');
 });
 
+test('AirWave：辨識用戶端清單與 AP 清單、時間與教室代號', () => {
+  const cl = G.parseAirwave([['使用者名稱', '角色', 'MAC 地址', '關聯時間', '裝置'],
+    ['x', 'authenticated', '9C:3E:53:C7:5E:0B', '12/19/26, 10:27 AM', 'LRES-AP505-022'],
+    ['y', 'denyall', '', '12/19/26, 1:05 PM', 'LRES-AP505-004']]);
+  assert.strictEqual(cl.kind, 'clients');
+  assert.strictEqual(cl.clients.length, 1);
+  same(cl.clients[0], { mac: '9c3e53c75e0b', ap: 'LRES-AP505-022', t: T('2026-12-19 10:27') });
+  const aps = G.parseAirwave([['\ufeff裝置', '狀態', '註釋', '用戶端'], ['LRES-AP505-T11', 'Up', '達人樓-南-D321電腦教室', '3']]);
+  assert.strictEqual(aps.kind, 'aps');
+  same(aps.aps[0], { ap: 'LRES-AP505-T11', note: '達人樓-南-D321電腦教室', room: 'D321電腦教室' });
+  assert.strictEqual(G.parseAirwave([['載具名稱', '電池']]), null);
+  assert.strictEqual(G.roomCode('d321電腦教室'), 'D321');
+});
+
+test('AirWave：同車多數決，舊連線不算，跟預定位置比對', () => {
+  const ap = { AP1: '勤學樓-東-C204'.split('-').pop(), AP2: 'A212' };
+  const now = T('2026-12-19 10:00');
+  const ds = [['AP1', 0], ['AP1', 1], ['AP1', 2], ['AP2', 3], ['AP2', 72]].map((x, i) => ({ name: 'n' + i, w: { ap: x[0], t: now - x[1] * H } }));
+  const w = G.cartWifi(ds.concat([{ name: 'z', w: null }]), ap, 'C204');
+  assert.strictEqual(w.status, 'home');
+  assert.strictEqual(w.room, 'C204');
+  assert.strictEqual(w.n, 3);
+  assert.strictEqual(w.of, 4); // 72 小時前那筆不算
+  same(w.others, [{ room: 'A212', n: 1 }]);
+  assert.strictEqual(G.cartWifi(ds, ap, 'D101').status, 'away');
+  assert.strictEqual(G.cartWifi(ds, ap, '').status, 'nohome');
+  assert.strictEqual(G.cartWifi([], ap, 'C204').status, 'none');
+});
+
 // ---------- 整合：試算表、收集器、通知、過期備案 ----------
 function setupSheets() {
   const s = ss.insertSheet(G.SHEET_SETTINGS);
@@ -313,6 +342,13 @@ test('doPost：密鑰錯誤拒絕、正確寫入平板狀態', () => {
   assert.strictEqual(a2.slot, '2');
   assert.strictEqual(sheets[G.SHEET_STATUS].get(2, 10) !== '', true);
   assert.strictEqual(props.LAST_SOURCE, 'collector');
+});
+
+test('AirWave 匯入：平板還沒有 MAC 時先不匯入', () => {
+  const r = G.importAirwave_({ kind: 'clients', clients: [{ mac: 'aabbcc000001', ap: 'AP1', t: 1 }] }, 'c.csv');
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.retry, true);
+  assert.ok(!sheets[G.SHEET_WIFI]);
 });
 
 test('通知：新的危險平板寄一封；同樣問題不重複寄；排除標籤不寄', () => {
@@ -397,7 +433,7 @@ test('充電車位置：收集器送座標 → 填預定位置 → 校正 → �
   let b1 = G.readRecords_().find(r => r.name.startsWith('B01'));
   assert.ok(b1.g && G.distM(b1.g, BASE) < 0.5);
   assert.strictEqual(b1.g[2], clock);
-  assert.strictEqual(b1.mac, 'aa:bb:cc:00:00:01');
+  assert.strictEqual(b1.mac, 'aabbcc000001');
   // 手動匯出的 Excel 沒有座標 → 保留舊座標
   G.ingest_([dev('B01S-lres-111eLearning', ['B車'], '90%', '2026-12-08 09:10:00')], 'excel', { full: false, note: 'x.xlsx' });
   b1 = G.readRecords_().find(r => r.name.startsWith('B01'));
@@ -432,6 +468,28 @@ test('充電車位置：收集器送座標 → 填預定位置 → 校正 → �
   assert.strictEqual(pb.away.length, 1);
   assert.ok(pb.away[0].name.startsWith('B04'));
   assert.strictEqual(pb.movedAt, clock);
+});
+
+test('AirWave 匯入：AP 對照 + 用戶端 → 儀表板 Wi-Fi 推算', () => {
+  clock = T('2026-12-08 10:30');
+  assert.strictEqual(G.importAirwave_({ kind: 'aps', aps: [{ ap: 'AP-022', note: '勤學樓-東-C204', room: 'C204' }, { ap: 'AP-T11', note: '達人樓-南-D321電腦教室', room: 'D321電腦教室' }] }).ok, true);
+  assert.strictEqual(G.readApRooms_()['AP-T11'], 'D321電腦教室');
+  const cl = [1, 2, 3].map(n => ({ mac: 'aabbcc00000' + n, ap: 'AP-T11', t: T('2026-12-08 10:20') }))
+    .concat([{ mac: 'aabbcc000004', ap: 'AP-022', t: T('2026-12-08 10:10') }, { mac: 'aabbcc000004', ap: 'AP-T11', t: T('2026-12-07 10:10') },
+      { mac: '112233445566', ap: 'AP-022', t: T('2026-12-08 10:00') }]);
+  const r = G.importAirwave_({ kind: 'clients', clients: cl }, 'c.csv');
+  assert.strictEqual(r.ok, true);
+  const wsh = sheets[G.SHEET_WIFI];
+  assert.strictEqual(wsh.getLastRow(), 5); // 只留本校 4 台平板，外部裝置不存
+  assert.strictEqual(G.readWifi_()['aabbcc000004'].ap, 'AP-022'); // 同一台取最新
+  const pb = G.dashboardData_().positions.find(p => p.cart === 'B車');
+  assert.strictEqual(pb.wifi.room, 'D321電腦教室');
+  assert.strictEqual(pb.wifi.n, 3);
+  assert.strictEqual(pb.wifi.of, 4);
+  assert.strictEqual(pb.wifi.status, 'away'); // 預定位置是 C204
+  G.setCartHome_('B車', 'D321');
+  assert.strictEqual(G.dashboardData_().positions.find(p => p.cart === 'B車').wifi.status, 'home');
+  assert.ok(G.dashboardData_().wifiAt);
 });
 
 test('recompute：改了充電車設定後重新分組', () => {

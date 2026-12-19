@@ -188,14 +188,16 @@
     </section>
 
     <section class="card" v-if="d.positions && d.positions.length">
-      <h2>充電車位置 <span class="pill s-low" v-if="awayCarts">{{ awayCarts }} 車不在預定位置</span></h2>
+      <h2>充電車位置 <span class="pill s-low" v-if="awayCarts">{{ awayCarts }} 車不在預定位置</span>
+        <span class="opts" v-if="d.wifiAt">AirWave 資料 {{ fmt(d.wifiAt).slice(5, 16) }} 匯入（{{ ago(d.wifiAt) }}）</span></h2>
       <table class="list pos">
-        <tr><th>充電車</th><th>預定位置</th><th>目前推算</th><th>不在車上</th><th>座標最後變動</th></tr>
+        <tr><th>充電車</th><th>預定位置</th><th v-if="hasWifi">Wi-Fi 推算（AirWave）</th><th>經緯度推算</th><th>不在車上</th><th>座標最後變動</th></tr>
         <tr v-for="p in d.positions" :key="p.cart">
           <td><b>{{ p.cart }}</b></td>
           <td><input class="home" :value="p.home" placeholder="例如 C204" maxlength="40" :disabled="saving === p.cart"
                      @change="saveHome(p, $event.target.value)" @keyup.enter="$event.target.blur()">
               <small v-if="saving === p.cart">儲存中…</small></td>
+          <td v-if="hasWifi" :class="'g-' + p.wifi.status" :title="wifiTitle(p)">{{ wifiText(p) }}</td>
           <td :class="'g-' + p.status">{{ where(p) }}</td>
           <td><span v-if="!p.away.length" class="quiet">{{ p.n ? '—' : '' }}</span>
               <span v-else :title="p.away.map(a => a.name + ' ' + a.m + ' 公尺').join('\n')">{{ p.away.length }} 台：{{ p.away.map(a => slotOf(a.name) + '（' + a.m + ' m）').join('、') }}</span></td>
@@ -203,7 +205,8 @@
         </tr>
       </table>
       <p class="no-print" style="font-size:.82rem;color:var(--quiet);margin:8px 0 0">位置是用 MDM 回報的平板經緯度推算（取同車平板的中心），誤差約 10～30 公尺、分不出樓層。
-        離車中心超過 {{ d.geo ? d.geo.awayM : 30 }} 公尺的平板列為「不在車上」。第一次使用：填好每台車的預定位置，等各車都停在定位時，到試算表選單「iPad 電量 → 以目前位置校正預定位置」執行一次。</p>
+        離車中心超過 {{ d.geo ? d.geo.awayM : 30 }} 公尺的平板列為「不在車上」。
+        Wi-Fi 推算是把 AirWave 匯出的用戶端清單放進匯入資料夾，看同車平板多數連在哪個 AP（AP 對到教室用「AP 對照」分頁），可以精確到教室，但只跟匯出的時間一樣新。第一次使用：填好每台車的預定位置，等各車都停在定位時，到試算表選單「iPad 電量 → 以目前位置校正預定位置」執行一次。</p>
     </section>
 
     <section class="card">
@@ -281,7 +284,9 @@ createApp({
         .filter(x => this.needs(x) && (this.withTeacher || x.kind !== 'teacher') && !(this.hideChecked && x.checked))
         .sort((a, b) => this.cartRank(a.cart) - this.cartRank(b.cart) || a.cart.localeCompare(b.cart) || this.bySlot(a, b));
     },
-    awayCarts() { return (this.d.positions || []).filter(p => p.status === 'away').length; },
+    hasWifi() { return (this.d.positions || []).some(p => p.wifi && p.wifi.status !== 'none'); },
+    // Wi-Fi 有資料就以 Wi-Fi 為準，沒有才看經緯度
+    awayCarts() { return (this.d.positions || []).filter(p => p.wifi && p.wifi.status !== 'none' ? p.wifi.status === 'away' : p.status === 'away').length; },
     staleList() { return this.active.filter(x => x.status === 'stale').sort((a, b) => (a.t || 0) - (b.t || 0)); },
     cartList() {
       const groups = {};
@@ -323,6 +328,16 @@ createApp({
       if (p.status === 'noref') return '預定位置還沒校正座標' + (near ? '；' + near : '');
       if (p.status === 'nohome') return near || '請填預定位置';
       return p.total ? '有座標的平板不足（' + p.n + ' 台）' : '—';
+    },
+    wifiText(p) {
+      const w = p.wifi;
+      if (!w || w.status === 'none') return '—';
+      return (w.status === 'home' ? '在預定位置：' : '') + w.room + '（' + w.n + '／' + w.of + ' 台）';
+    },
+    wifiTitle(p) {
+      const w = p.wifi;
+      if (!w || w.status === 'none') return '';
+      return '最新連線 ' + this.fmt(w.at) + (w.others.length ? '\n其他：' + w.others.map(o => o.room + ' ' + o.n + ' 台').join('、') : '');
     },
     slotOf(name) { const x = this.d.devices.find(v => v.name === name); return !x || !x.slot ? name : x.slot === '師' ? '老師機' : x.slot + '號'; },
     // 充電車順序依「充電車」分頁的排序；不在清單裡的（例如未分車）排最後

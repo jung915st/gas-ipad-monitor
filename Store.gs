@@ -132,21 +132,45 @@ function dashboardData_() {
     carts: carts.slice().sort((a, b) => a.order - b.order).map(c => c.name),
     devices: devices,
     geo: geoFromSettings_(cfg),
-    positions: cartPositions_(records, carts, readRefs_(), geoFromSettings_(cfg)),
+    positions: cartPositions_(records, carts, readRefs_(), geoFromSettings_(cfg), readWifi_(), readApRooms_()),
+    wifiAt: +props.WIFI_IMPORT_AT || null,
   };
 }
 
 // 各車位置（給儀表板，不含座標）
-function cartPositions_(records, carts, refs, geo) {
+function cartPositions_(records, carts, refs, geo, wifi, apRoom) {
   return carts.slice().sort((a, b) => a.order - b.order).map(c => {
     const mine = records.filter(r => r.cart === c.name && !r.excluded);
     const pos = cartPosition(mine, geo);
     const loc = locateCart(pos, c.home, refs, geo);
+    const wf = cartWifi(mine.map(r => ({ name: r.name, w: (wifi || {})[r.mac] || null })), apRoom, c.home);
     return {
       cart: c.name, home: c.home, total: mine.length, n: pos.n, inliers: pos.inliers, spreadM: pos.spreadM,
       away: pos.away, movedAt: pos.movedAt, status: loc.status, homeM: loc.homeM, nearest: loc.nearest, nearestM: loc.nearestM,
+      wifi: wf,
     };
   });
+}
+
+// AirWave 匯出檔：AP 清單 → 「AP 對照」；用戶端清單 → 只留本校平板 → 「Wi-Fi 連線」
+// 回傳 { ok, note }；平板還沒有 MAC（收集腳本舊版）時 ok=false、retry=true，檔案留在資料夾下次再試
+function importAirwave_(aw, fileName) {
+  if (aw.kind === 'aps') {
+    replaceSheet_(SHEET_APS, AP_HEADERS, aw.aps.map(a => [a.ap, a.note, a.room]));
+    return { ok: true, note: 'AP 對照 ' + aw.aps.length + ' 台' };
+  }
+  const records = readRecords_().filter(r => r.mac);
+  if (!records.length) return { ok: false, retry: true, note: '平板還沒有 Wi-Fi MAC，請先把收集腳本更新到 v1.3.0' };
+  const byMac = {};
+  aw.clients.forEach(c => { if (!byMac[c.mac] || (c.t || 0) > (byMac[c.mac].t || 0)) byMac[c.mac] = c; });
+  const apRoom = readApRooms_();
+  const rows = records.filter(r => byMac[r.mac]).sort((a, b) => a.name.localeCompare(b.name)).map(r => {
+    const c = byMac[r.mac];
+    return [r.name, r.mac, c.ap, apRoom[c.ap] || '', c.t ? fmtTime(c.t) : ''];
+  });
+  replaceSheet_(SHEET_WIFI, WIFI_HEADERS, rows);
+  PropertiesService.getScriptProperties().setProperties({ WIFI_IMPORT_AT: String(Date.now()) });
+  return { ok: true, note: 'Wi-Fi 連線：' + rows.length + '／' + records.length + ' 台平板有對到' };
 }
 
 // 儀表板改「預定位置」

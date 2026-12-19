@@ -1,4 +1,4 @@
-// Import.gs — 備案：讀取匯入資料夾裡 SudoMDM「匯出至 Excel」的檔案
+// Import.gs — 讀取匯入資料夾：SudoMDM「匯出至 Excel」（備案）、AirWave 的 AP 清單與用戶端清單（充電車位置）
 
 const TMP_PREFIX = '~暫存-';
 
@@ -31,6 +31,15 @@ function importFromFolder_() {
       return;
     }
     if (!values) return; // 不是試算表檔案，略過
+    const aw = parseAirwave(values);
+    if (aw) {
+      const r = importAirwave_(aw, name);
+      if (r.retry) { results.push(name + '：' + r.note); return; } // 留在資料夾，下次再試
+      results.push(name + '：' + r.note);
+      logIngest_('AirWave', aw.kind === 'aps' ? aw.aps.length : aw.clients.length, r.ok, name + ' ' + r.note);
+      f.moveTo(done);
+      return;
+    }
     const parsed = parseExportRows(values, knownLabels_(cfg));
     if (parsed.error) {
       results.push(name + '：' + parsed.error);
