@@ -52,6 +52,7 @@ SudoMDM 後台（長開電腦的 Chrome，保持登入）
 | `index.html` | 儀表板（Vue 3） |
 | `collector/sudomdm-collector.user.js` | Tampermonkey 收集腳本（不上傳到 Apps Script） |
 | `test/run-tests.js` | 以 Node 模擬 Apps Script 服務的測試：`node test/run-tests.js` |
+| `tools/airwave-fetch.py` | obsv01 每天抓 AirWave：平板最近連線的 AP → GAS（Python 標準函式庫，設定在 `.airwave.env`） |
 | `tools/deploy.sh` | clasp 部署腳本（與其他 GAS 工具相同流程） |
 
 ## 試算表分頁

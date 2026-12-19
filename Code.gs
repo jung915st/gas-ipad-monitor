@@ -24,6 +24,19 @@ function doPost(e) {
     if (body.loggedIn === false) collectorLoggedOut_(now);
     return json_({ ok: true });
   }
+  // obsv01 的 AirWave 抓取程式：先要平板 MAC 清單，再送回每台最近連線的 AP
+  if (body.type === 'airwave-macs') {
+    return json_({ ok: true, macs: readRecords_().map(r => r.mac).filter(Boolean) });
+  }
+  if (body.type === 'airwave') {
+    const clients = (Array.isArray(body.clients) ? body.clients : [])
+      .map(c => ({ mac: normMac(c && c.mac), ap: String((c && c.ap) || '').trim(), t: toMs(c && c.t) }))
+      .filter(c => c.mac && c.ap);
+    if (!clients.length) return json_({ ok: false, error: 'no clients' });
+    const r = importAirwave_({ kind: 'clients', clients: clients }, 'obsv01');
+    logIngest_('AirWave', clients.length, r.ok, 'obsv01 自動抓取 ' + r.note);
+    return json_({ ok: r.ok, note: r.note });
+  }
   if (body.type === 'devices') {
     const devices = Array.isArray(body.devices) ? body.devices : [];
     if (!devices.length) return json_({ ok: false, error: 'no devices' });

@@ -581,6 +581,21 @@ test('每日位置紀錄：過了設定時間記一次、隔天跟前一天比�
   assert.ok(sh.getLastRow() >= 3);
 });
 
+test('obsv01 AirWave：密鑰保護、取得 MAC 清單、送回連線資料', () => {
+  assert.strictEqual(post({ token: 'x', type: 'airwave-macs' }).ok, false);
+  const m = post({ token: 'secret', type: 'airwave-macs' });
+  assert.ok(m.ok && m.macs.indexOf('aabbcc000001') >= 0);
+  assert.strictEqual(post({ token: 'secret', type: 'airwave', clients: [] }).ok, false);
+  clock = T('2026-12-09 08:00');
+  const r = post({ token: 'secret', type: 'airwave', clients: [1, 2, 3, 4].map(n => ({ mac: 'AA:BB:CC:00:00:0' + n, ap: 'AP-022', t: T('2026-12-09 07:50') }))
+    .concat([{ mac: '11:22:33:44:55:66', ap: 'AP-022', t: 1 }]) });
+  assert.strictEqual(r.ok, true);
+  assert.ok(r.note.indexOf('4／4') >= 0, r.note);
+  const pb = G.dashboardData_().positions.find(p => p.cart === 'B車');
+  assert.strictEqual(pb.wifi.room, 'C204');
+  assert.strictEqual(pb.wifi.n, 4);
+});
+
 test('recompute：改了充電車設定後重新分組', () => {
   const c = sheets[G.SHEET_CARTS];
   c.set(2, 2, 'A 車（一年級）');

@@ -1,3 +1,4 @@
 .clasp.json
 .deployment-id
 node_modules/
+.airwave.env
