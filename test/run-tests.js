@@ -61,7 +61,7 @@ const ctx = {
     setProperties: o => Object.keys(o).forEach(k => { props[k] = String(o[k]); }), deleteProperty: k => { delete props[k]; },
     getProperties: () => Object.assign({}, props),
   }) },
-  LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
+  LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }), getDocumentLock: () => ({ tryLock() { return true; }, releaseLock() {} }) },
   MailApp: { sendEmail: m => mails.push(m) },
   ScriptApp: { getService: () => ({ getUrl: () => 'https://script.google.com/a/macros/example.edu.tw/s/TEST/exec' }) },
   DriveApp: { getFolderById: id => ({ getUrl: () => 'https://drive.google.com/drive/folders/' + id }) },

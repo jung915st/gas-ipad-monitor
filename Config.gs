@@ -1,6 +1,6 @@
 // Config.gs — 版本、試算表分頁、設定讀取、初始化與選單
 
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.4.1';
 
 const SHEET_SETTINGS = '設定';
 const SHEET_CARTS = '充電車';
@@ -139,7 +139,9 @@ function readWifi_() {
 
 function replaceSheet_(name, headers, rows) {
   let sh = sheet_(name);
-  if (!sh) { sh = ss_().insertSheet(name); sh.setFrozenRows(1); }
+  if (!sh) {
+    try { sh = ss_().insertSheet(name); sh.setFrozenRows(1); } catch (e) { sh = sheet_(name); if (!sh) throw e; } // 同時建立時改用已存在的
+  }
   const old = sh.getLastRow();
   if (old > 0) sh.getRange(1, 1, old, headers.length).clearContent();
   sh.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold');

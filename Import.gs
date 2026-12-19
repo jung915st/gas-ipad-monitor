@@ -8,6 +8,17 @@ function knownLabels_(cfg) {
 
 // 回傳處理結果文字陣列
 function importFromFolder_() {
+  // 選單「立即檢查」和 15 分鐘排程可能同時跑，用文件鎖避免同一個檔案被讀兩次
+  const lock = LockService.getDocumentLock();
+  if (!lock.tryLock(1000)) return ['另一個匯入正在進行，請稍後再看接收紀錄'];
+  try {
+    return importFromFolderLocked_();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function importFromFolderLocked_() {
   const cfg = readSettings_();
   if (!cfg['匯入資料夾ID']) return [];
   const folder = DriveApp.getFolderById(cfg['匯入資料夾ID']);
