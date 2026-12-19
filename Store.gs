@@ -134,6 +134,8 @@ function dashboardData_() {
     geo: geoFromSettings_(cfg),
     positions: cartPositions_(records, carts, readRefs_(), geoFromSettings_(cfg), readWifi_(), readApRooms_()),
     wifiAt: +props.WIFI_IMPORT_AT || null,
+    moves: latestMoves_(),
+    snapTime: String(cfg['位置紀錄時間'] || '07:30'),
   };
 }
 
@@ -243,4 +245,75 @@ function setChecked_(name, checked) {
   } finally {
     lock.releaseLock();
   }
+}
+
+// ---------- 每日位置紀錄 ----------
+
+function readSnapshots_() {
+  const sh = sheet_(SHEET_SNAP);
+  const byDate = {};
+  if (!sh || sh.getLastRow() < 2) return { dates: [], byDate: byDate };
+  sh.getRange(2, 1, sh.getLastRow() - 1, SNAP_HEADERS.length).getValues().forEach(r => {
+    const date = String(r[0]).trim();
+    if (!date) return;
+    (byDate[date] = byDate[date] || { time: String(r[1]), list: [] }).list.push({
+      cart: String(r[2]), home: String(r[3]), where: String(r[4]),
+      source: String(r[5]) === 'Wi-Fi' ? 'wifi' : String(r[5]) === '經緯度' ? 'gps' : '', status: String(r[6]),
+      strays: String(r[8]).split('、').filter(Boolean).map(x => { const i = x.lastIndexOf('@'); return i < 0 ? { name: x, at: '' } : { name: x.slice(0, i), at: x.slice(i + 1) }; }),
+    });
+  });
+  return { dates: Object.keys(byDate).sort(), byDate: byDate };
+}
+
+// 記錄今天（同一天再記會覆蓋），回傳 { date, count, diff }
+function takeSnapshot_(now) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const cfg = readSettings_();
+    const date = fmtTime(now).slice(0, 10), time = fmtTime(now).slice(11, 16);
+    const snaps = cartPositions_(readRecords_(), readCarts_(), readRefs_(), geoFromSettings_(cfg), readWifi_(), readApRooms_())
+      .filter(p => p.total > 0).map(p => cartSnapshot(p, now));
+    const old = readSnapshots_();
+    const keepFrom = fmtTime(now - SNAP_KEEP_DAYS * 86400000).slice(0, 10);
+    const rows = [];
+    old.dates.filter(d => d !== date && d >= keepFrom).forEach(d => old.byDate[d].list.forEach(s => rows.push(snapRow_(d, old.byDate[d].time, s))));
+    snaps.forEach(s => rows.push(snapRow_(date, time, s)));
+    rows.sort((a, b) => (b[0] + b[1]).localeCompare(a[0] + a[1])); // 新的在上面
+    replaceSheet_(SHEET_SNAP, SNAP_HEADERS, rows);
+    PropertiesService.getScriptProperties().setProperty('SNAPSHOT_DATE', date);
+    const prevDate = old.dates.filter(d => d < date).pop();
+    return { date: date, count: snaps.length, diff: diffSnapshots(prevDate ? old.byDate[prevDate].list : [], snaps) };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function snapRow_(date, time, s) {
+  const SRC = { wifi: 'Wi-Fi', gps: '經緯度' };
+  const ST = { home: '在預定位置', away: '不在預定位置', nohome: '沒填預定位置', noref: '預定位置未校正', unknown: '資料不足' };
+  return [date, time, s.cart, s.home, s.where, SRC[s.source] || '', ST[s.status] || s.status, String((s.strays || []).length),
+    (s.strays || []).map(x => x.name + (x.at ? '@' + x.at : '')).join('、')];
+}
+
+// 排程呼叫：過了設定時間、今天還沒記錄 → 記錄一次
+function maybeSnapshot_(now) {
+  const cfg = readSettings_();
+  const t = range_('00:00-' + (cfg['位置紀錄時間'] || '07:30'), ['00:00', '07:30'])[1];
+  const today = fmtTime(now).slice(0, 10);
+  if (PropertiesService.getScriptProperties().getProperty('SNAPSHOT_DATE') === today) return null;
+  if (localMinuteOfDay(now) < hmToMin_(t)) return null;
+  return takeSnapshot_(now);
+}
+
+// 儀表板：最新一次跟前一次比較
+function latestMoves_() {
+  const s = readSnapshots_();
+  if (!s.dates.length) return null;
+  const date = s.dates[s.dates.length - 1], prev = s.dates[s.dates.length - 2];
+  const cur = s.byDate[date].list;
+  const diff = prev ? diffSnapshots(s.byDate[prev].list, cur) : { carts: [], devices: [] };
+  return { date: date, time: s.byDate[date].time, prevDate: prev || '', carts: diff.carts, devices: diff.devices,
+    awayCarts: cur.filter(x => x.status === '不在預定位置').map(x => ({ cart: x.cart, where: x.where, home: x.home })),
+    strayCount: cur.reduce((n, x) => n + x.strays.length, 0) };
 }

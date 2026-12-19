@@ -97,7 +97,7 @@ const files = fs.readdirSync(dir).filter(f => f.endsWith('.gs')).sort((a, b) => 
 const src = files.map(f => fs.readFileSync(path.join(dir, f), 'utf8')).join('\n;\n') +
   '\n;this.__x = { DEFAULT_RULES, toMs, fmtTime, inWindow, parseBattery, addPoint, evaluate, assignCart, mergeDevices, parseExportRows,' +
   ' readSettings_, setSetting_, ingest_, readRecords_, dashboardData_, setChecked_, doPost, checkHealth_, notifyProblems_, recompute_,' +
-  ' setCartHome_, calibrateHomes_, importAirwave_, uploadAirwave_, readWifi_, readApRooms_, parseAirwave, cartWifi, roomCode, SHEET_WIFI, SHEET_APS, readRefs_, distM, cartPosition, locateCart, parseLatLng, SHEET_REFS,' +
+  ' setCartHome_, calibrateHomes_, importAirwave_, uploadAirwave_, takeSnapshot_, maybeSnapshot_, cartSnapshot, diffSnapshots, SHEET_SNAP, readWifi_, readApRooms_, parseAirwave, cartWifi, roomCode, SHEET_WIFI, SHEET_APS, readRefs_, distM, cartPosition, locateCart, parseLatLng, SHEET_REFS,' +
   ' SETTING_DEFS, DEFAULT_CARTS, STATUS_HEADERS, SHEET_SETTINGS, SHEET_CARTS, SHEET_STATUS, SHEET_LOG };';
 vm.runInContext(src, ctx, { filename: 'all.gs' });
 const G = ctx.__x;
@@ -325,6 +325,24 @@ test('AirWave：同車多數決，舊連線不算，跟預定位置比對', () =
   assert.strictEqual(G.cartWifi([], ap, 'C204').status, 'none');
 });
 
+test('每日紀錄：Wi-Fi 夠新用 Wi-Fi、否則用經緯度；前後比較找出換位置的車與離開的平板', () => {
+  const now = T('2026-12-19 07:30');
+  const p = { cart: 'F車', home: 'C301', status: 'away', nearest: 'D426', away: [{ name: 'F03', m: 70 }],
+    wifi: { status: 'away', room: 'D426', at: now - 3 * H, strays: [{ name: 'F18', room: 'B217' }] } };
+  const a = G.cartSnapshot(p, now);
+  same([a.where, a.source, a.strays], ['D426', 'wifi', [{ name: 'F18', at: 'B217' }]]);
+  const b = G.cartSnapshot(Object.assign({}, p, { wifi: Object.assign({}, p.wifi, { at: now - 48 * H }) }), now);
+  same([b.where, b.source, b.strays], ['D426', 'gps', [{ name: 'F03', at: '70 m' }]]);
+  const home = G.cartSnapshot({ cart: 'A車', home: 'A408', status: 'home', nearest: 'A408', away: [], wifi: { status: 'none' } }, now);
+  assert.strictEqual(home.where, 'A408');
+  const d = G.diffSnapshots(
+    [{ cart: 'F車', where: 'C301', source: 'wifi', strays: [{ name: 'F05', at: '' }] }, { cart: 'A車', where: 'A408', source: 'gps', strays: [] }],
+    [{ cart: 'F車', where: 'D426', source: 'wifi', home: 'C301', status: 'away', strays: [{ name: 'F18', at: 'B217' }] },
+      { cart: 'A車', where: '立人樓-北-A408', source: 'gps', strays: [{ name: 'A13', at: '39 m' }] }]);
+  same(d.carts, [{ cart: 'F車', from: 'C301', to: 'D426', home: 'C301', status: 'away' }]);
+  same(d.devices, [{ name: 'F18', cart: 'F車', change: 'left', at: 'B217' }, { name: 'F05', cart: 'F車', change: 'back', at: '' }]);
+});
+
 // ---------- 整合：試算表、收集器、通知、過期備案 ----------
 function setupSheets() {
   const s = ss.insertSheet(G.SHEET_SETTINGS);
@@ -536,6 +554,31 @@ test('儀表板上傳 AirWave CSV：存進匯入資料夾並立刻匯入；不�
   const pb = r.data.positions.find(p => p.cart === 'B車');
   assert.strictEqual(pb.wifi.room, 'C204');
   assert.strictEqual(pb.wifi.status, 'away'); // 預定位置 D321
+});
+
+test('每日位置紀錄：過了設定時間記一次、隔天跟前一天比較', () => {
+  clock = T('2026-12-08 12:00');
+  let r = G.maybeSnapshot_(clock);
+  assert.ok(r && r.date === '2026-12-08');
+  assert.strictEqual(G.maybeSnapshot_(clock), null); // 同一天不重複
+  let mv = G.dashboardData_().moves;
+  assert.strictEqual(mv.prevDate, '');
+  clock = T('2026-12-09 07:00');
+  assert.strictEqual(G.maybeSnapshot_(clock), null); // 還沒到 07:30
+  clock = T('2026-12-09 07:45');
+  const cl = '"使用者名稱","角色","MAC 地址","關聯時間","裝置"\n' +
+    [[1, 'AP-T11'], [2, 'AP-T11'], [3, 'AP-T11'], [4, 'AP-022']].map(x => '"u","a","AA:BB:CC:00:00:0' + x[0] + '","12/9/26, 7:30 AM","' + x[1] + '"').join('\n');
+  G.uploadAirwave_('client_all_2.csv', cl);
+  r = G.maybeSnapshot_(clock);
+  assert.ok(r && r.date === '2026-12-09');
+  mv = G.dashboardData_().moves;
+  assert.strictEqual(mv.prevDate, '2026-12-08');
+  same(mv.carts.map(m => [m.cart, m.from, m.to]), [['B車', 'C204', 'D321電腦教室']]);
+  same(mv.devices.map(m => [m.name.slice(0, 3), m.change, m.at]), [['B04', 'left', 'C204']]);
+  // 歷史留在「位置紀錄」分頁，新的在上面
+  const sh = sheets[G.SHEET_SNAP];
+  assert.strictEqual(sh.get(2, 1), '2026-12-09');
+  assert.ok(sh.getLastRow() >= 3);
 });
 
 test('recompute：改了充電車設定後重新分組', () => {

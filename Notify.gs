@@ -44,6 +44,7 @@ function notifyProblems_(records, cfg, now, rules) {
 function tick() {
   try { importFromFolder_(); } catch (e) { logIngest_('手動匯出', 0, false, String(e && e.message || e)); }
   checkHealth_(Date.now());
+  try { maybeSnapshot_(Date.now()); } catch (e) { console.error('位置紀錄失敗：' + (e && e.message || e)); }
 }
 
 // 健康狀態：ok → expired（收集器停止，請重新登入）→ fallback（請改用手動匯出）

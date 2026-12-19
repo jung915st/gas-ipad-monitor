@@ -218,6 +218,26 @@
         Wi-Fi 推算是把 AirWave 匯出的用戶端清單用右上角「上傳 AirWave CSV」上傳（或放進匯入資料夾），看同車平板多數連在哪個 AP（AP 對到教室用「AP 對照」分頁），可以精確到教室，但只跟匯出的時間一樣新。第一次使用：填好每台車的預定位置，等各車都停在定位時，到試算表選單「iPad 電量 → 以目前位置校正預定位置」執行一次。</p>
     </section>
 
+    <section class="card" v-if="d.moves">
+      <h2>位置變動
+        <span class="opts">{{ d.moves.date.slice(5) }} {{ d.moves.time }} 記錄<template v-if="d.moves.prevDate">，跟 {{ d.moves.prevDate.slice(5) }} 比</template></span></h2>
+      <div v-if="!d.moves.prevDate" class="empty">今天是第一次記錄，之後每天會列出跟前一次比的變動。</div>
+      <template v-else>
+        <div v-if="!d.moves.carts.length && !d.moves.devices.length" class="empty">跟前一次比沒有變動。</div>
+        <table v-if="d.moves.carts.length" class="list" style="margin-bottom:8px">
+          <tr><th>充電車</th><th>原本</th><th>現在</th><th>預定位置</th></tr>
+          <tr v-for="m in d.moves.carts" :key="m.cart"><td><b>{{ m.cart }}</b></td><td>{{ m.from }}</td><td class="g-away">{{ m.to }}</td><td>{{ m.home || '—' }}</td></tr>
+        </table>
+        <table v-if="d.moves.devices.length" class="list">
+          <tr><th>充電車</th><th>平板</th><th>變動</th></tr>
+          <tr v-for="m in d.moves.devices" :key="m.name + m.change"><td>{{ m.cart }}</td><td>{{ slotOf(m.name) }}　<small class="quiet">{{ m.name }}</small></td>
+            <td :class="m.change === 'left' ? 'g-away' : 'g-home'">{{ m.change === 'left' ? '離開車子' + (m.at ? '（' + m.at + '）' : '') : '回到車上' }}</td></tr>
+        </table>
+      </template>
+      <p v-if="d.moves.awayCarts.length" style="margin:8px 0 0;font-size:.88rem">目前不在預定位置：{{ d.moves.awayCarts.map(x => x.cart + '（在 ' + x.where + '）').join('、') }}</p>
+      <p class="no-print" style="font-size:.82rem;color:var(--quiet);margin:8px 0 0">每天 {{ d.snapTime || '07:30' }} 後自動記錄一次（Wi-Fi 資料在 36 小時內就用 Wi-Fi，否則用經緯度；平板離開／回到車上只在 Wi-Fi 資料時比較，經緯度誤差太大），歷史在試算表「位置紀錄」分頁，保留 90 天。</p>
+    </section>
+
     <section class="card">
       <h2>很久沒回報的平板 <span class="pill s-stale" v-if="staleList.length">{{ staleList.length }}</span></h2>
       <p style="margin:0 0 8px;font-size:.88rem;color:var(--quiet)">超過 {{ d.rules.staleHours }} 小時沒跟 MDM 聯絡，電量是舊資料。可能沒電、收在櫃子裡、沒連網或遺失，請找出來開機並連上 Wi-Fi。</p>

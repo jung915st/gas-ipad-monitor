@@ -1,6 +1,6 @@
 // Config.gs — 版本、試算表分頁、設定讀取、初始化與選單
 
-const APP_VERSION = '1.5.0';
+const APP_VERSION = '1.6.0';
 
 const SHEET_SETTINGS = '設定';
 const SHEET_CARTS = '充電車';
@@ -13,6 +13,9 @@ const SHEET_APS = 'AP 對照';
 const SHEET_WIFI = 'Wi-Fi 連線';
 const AP_HEADERS = ['AP 名稱', '註釋（AirWave）', '教室'];
 const WIFI_HEADERS = ['平板', 'Wi-Fi MAC', 'AP', '教室', '關聯時間'];
+const SHEET_SNAP = '位置紀錄';
+const SNAP_HEADERS = ['日期', '時間', '充電車', '預定位置', '位置', '來源', '狀態', '不在車上(台)', '不在車上的平板（名稱@位置）'];
+const SNAP_KEEP_DAYS = 90;
 const LOG_MAX_ROWS = 500;
 const IMPORT_FOLDER_NAME = 'iPad 電量匯入（SudoMDM Excel）';
 const IMPORTED_SUBFOLDER = '已匯入';
@@ -35,6 +38,7 @@ const SETTING_DEFS = [
   ['收集密鑰', '', '初始化時自動產生；填到 Tampermonkey 收集腳本'],
   ['離車判定距離(公尺)', 30, '平板離所屬充電車中心超過這個距離，列為「不在車上」（MDM 定位誤差約 10～30 公尺）'],
   ['位置判定距離(公尺)', 25, '充電車中心離「預定位置」的參考點在這個距離內，算「在預定位置」'],
+  ['位置紀錄時間', '07:30', '每天這個時間後自動記錄一次各車位置（Wi-Fi 優先，沒有新的 Wi-Fi 資料就用經緯度），儀表板列出跟前一次比的變動'],
   ['網頁網址', '', '儀表板正式部署網址（結尾 /exec，例如 https://script.google.com/a/macros/學校網域/s/部署ID/exec）；收集腳本與通知信都用這個網址'],
 ];
 
@@ -182,6 +186,7 @@ function onOpen() {
     .addItem('立即檢查匯入資料夾', 'menuImportNow')
     .addItem('重新計算狀態', 'menuRecompute')
     .addItem('以目前位置校正預定位置（車都在定位時執行）', 'menuCalibrate')
+    .addItem('立即記錄今天的位置', 'menuSnapshot')
     .addItem('寄送測試信', 'menuTestMail')
     .addSeparator()
     .addItem('關於', 'menuAbout')
@@ -280,6 +285,11 @@ function menuCalibrate() {
   const r = calibrateHomes_();
   ui.alert('已校正 ' + r.done.length + ' 台車' + (r.done.length ? '：' + r.done.join('、') : '') +
     (r.skipped.length ? '\n\n沒校正：' + r.skipped.join('、') : ''));
+}
+
+function menuSnapshot() {
+  const r = takeSnapshot_(Date.now());
+  SpreadsheetApp.getUi().alert('已記錄 ' + r.date + ' 的位置（' + r.count + ' 台車）。\n變動：車 ' + r.diff.carts.length + ' 台、平板 ' + r.diff.devices.length + ' 台。');
 }
 
 function menuTestMail() {

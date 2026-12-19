@@ -398,11 +398,56 @@ function cartWifi(devices, apRoom, home, opt) {
   const rank = Object.keys(cnt).map(k => ({ room: k, n: cnt[k] })).sort((a, b) => b.n - a.n || a.room.localeCompare(b.room));
   const top = rank[0];
   const h = String(home || '').trim();
+  // 連到別間教室的平板（只看採用的紀錄）＝不在車上
+  const strays = use.map(d => ({ name: d.name, room: (apRoom || {})[d.w.ap] || d.w.ap }))
+    .filter(x => x.room !== top.room && !sameRoom(x.room, top.room))
+    .sort((a, b) => a.name.localeCompare(b.name));
   return {
     status: !h ? 'nohome' : sameRoom(h, top.room) ? 'home' : 'away',
     room: top.room, n: top.n, of: use.length, at: latest || null,
-    others: rank.slice(1, 4),
+    others: rank.slice(1, 4), strays: strays,
   };
+}
+
+// ---------- 每日位置紀錄與變動 ----------
+
+const DEFAULT_SNAP = { wifiMaxHours: 36 };
+
+// 一台車一天的位置：Wi-Fi 資料夠新就用 Wi-Fi，否則用經緯度
+// p：cartPositions_ 的一列；回傳 { cart, home, where, source, status, strays:[{ name, at }] }
+function cartSnapshot(p, now, opt) {
+  const o = Object.assign({}, DEFAULT_SNAP, opt || {});
+  const w = p.wifi;
+  if (w && w.status !== 'none' && w.at && now - w.at <= o.wifiMaxHours * 3600000) {
+    return { cart: p.cart, home: p.home || '', where: w.room, source: 'wifi', status: w.status,
+      strays: (w.strays || []).map(x => ({ name: x.name, at: x.room })) };
+  }
+  const where = p.status === 'home' ? p.home : (p.nearest || '');
+  return { cart: p.cart, home: p.home || '', where: where, source: (where || (p.away || []).length) ? 'gps' : '',
+    status: p.status, strays: (p.away || []).map(x => ({ name: x.name, at: x.m + ' m' })) };
+}
+
+// 兩次紀錄比較：prev、cur = [cartSnapshot]
+// 回傳 { carts:[{ cart, from, to, home, status }], devices:[{ name, cart, change:'left'|'back', at }] }
+function diffSnapshots(prev, cur) {
+  const before = {};
+  (prev || []).forEach(s => { before[s.cart] = s; });
+  const carts = [], devices = [];
+  (cur || []).forEach(s => {
+    const b = before[s.cart];
+    if (!b) return;
+    if (s.where && b.where && s.where !== b.where && !sameRoom(s.where, b.where)) {
+      carts.push({ cart: s.cart, from: b.where, to: s.where, home: s.home, status: s.status });
+    }
+    // 經緯度誤差大，平板的離開／回來只在前後兩次都是 Wi-Fi 資料時才比較
+    if (s.source !== 'wifi' || b.source !== 'wifi') return;
+    const was = {};
+    (b.strays || []).forEach(x => { was[x.name] = x; });
+    const now = {};
+    (s.strays || []).forEach(x => { now[x.name] = x; if (!was[x.name]) devices.push({ name: x.name, cart: s.cart, change: 'left', at: x.at }); });
+    (b.strays || []).forEach(x => { if (!now[x.name]) devices.push({ name: x.name, cart: s.cart, change: 'back', at: '' }); });
+  });
+  return { carts: carts, devices: devices };
 }
 
 // 依緊急程度排序：先狀態，再電量由低到高，再名稱
@@ -458,5 +503,6 @@ if (typeof module !== 'undefined') {
   module.exports = { DEFAULT_RULES, STATUS_LABEL, toMs, fmtTime, localMinuteOfDay, inWindow, parseBattery, addPoint,
     evaluate, needsCheck, isAlert, assignCart, normalizeIncoming, mergeDevices, compareUrgency, parseExportRows,
     parseLatLng, distM, cartPosition, locateCart, DEFAULT_GEO,
-    normMac, parseAwTime, roomCode, roomFromNote, sameRoom, parseAirwave, cartWifi, DEFAULT_WIFI };
+    normMac, parseAwTime, roomCode, roomFromNote, sameRoom, parseAirwave, cartWifi, DEFAULT_WIFI,
+    cartSnapshot, diffSnapshots, DEFAULT_SNAP };
 }
