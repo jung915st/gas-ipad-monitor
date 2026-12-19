@@ -47,6 +47,10 @@
     .pos input.home { width:110px; font:inherit; font-size:.9rem; padding:4px 6px; border:1px solid var(--line); border-radius:5px; }
     .g-home { color:var(--ok); font-weight:600; } .g-away { color:var(--low); font-weight:600; } .g-noref, .g-nohome, .g-unknown { color:var(--quiet); }
     .quiet { color:var(--quiet); }
+    .upbtn { font-size:.88rem; padding:5px 12px; border-radius:6px; border:1px solid var(--main); color:var(--main); background:#fff; cursor:pointer; }
+    .upbtn.busy { opacity:.6; cursor:wait; }
+    .upmsg { font-size:.86rem; background:#eef6ee; border:1px solid #cfe5cf; border-radius:6px; padding:6px 10px; margin:-2px 0 10px; white-space:pre-line; }
+    .upmsg.err { background:#fdecea; border-color:#f5c2bd; }
     .carts { display:grid; grid-template-columns:repeat(auto-fill,minmax(340px,1fr)); gap:12px; }
     .cart { border:1px solid var(--line); border-radius:10px; padding:10px; }
     .cart h3 { margin:0 0 8px; font-size:1rem; display:flex; gap:8px; align-items:baseline; }
@@ -189,7 +193,12 @@
 
     <section class="card" v-if="d.positions && d.positions.length">
       <h2>充電車位置 <span class="pill s-low" v-if="awayCarts">{{ awayCarts }} 車不在預定位置</span>
-        <span class="opts" v-if="d.wifiAt">AirWave 資料 {{ fmt(d.wifiAt).slice(5, 16) }} 匯入（{{ ago(d.wifiAt) }}）</span></h2>
+        <span class="opts no-print">
+          <span v-if="d.wifiAt">AirWave 資料 {{ fmt(d.wifiAt).slice(5, 16) }} 匯入（{{ ago(d.wifiAt) }}）</span>
+          <label class="upbtn" :class="{ busy: uploading }">{{ uploading ? '上傳中…' : '上傳 AirWave CSV' }}
+            <input type="file" accept=".csv,text/csv" multiple hidden :disabled="uploading" @change="uploadCsv($event)"></label>
+        </span></h2>
+      <div v-if="uploadMsg" class="upmsg no-print" :class="{ err: uploadErr }">{{ uploadMsg }}</div>
       <table class="list pos">
         <tr><th>充電車</th><th>預定位置</th><th v-if="hasWifi">Wi-Fi 推算（AirWave）</th><th>經緯度推算</th><th>不在車上</th><th>座標最後變動</th></tr>
         <tr v-for="p in d.positions" :key="p.cart">
@@ -206,7 +215,7 @@
       </table>
       <p class="no-print" style="font-size:.82rem;color:var(--quiet);margin:8px 0 0">位置是用 MDM 回報的平板經緯度推算（取同車平板的中心），誤差約 10～30 公尺、分不出樓層。
         離車中心超過 {{ d.geo ? d.geo.awayM : 30 }} 公尺的平板列為「不在車上」。
-        Wi-Fi 推算是把 AirWave 匯出的用戶端清單放進匯入資料夾，看同車平板多數連在哪個 AP（AP 對到教室用「AP 對照」分頁），可以精確到教室，但只跟匯出的時間一樣新。第一次使用：填好每台車的預定位置，等各車都停在定位時，到試算表選單「iPad 電量 → 以目前位置校正預定位置」執行一次。</p>
+        Wi-Fi 推算是把 AirWave 匯出的用戶端清單用右上角「上傳 AirWave CSV」上傳（或放進匯入資料夾），看同車平板多數連在哪個 AP（AP 對到教室用「AP 對照」分頁），可以精確到教室，但只跟匯出的時間一樣新。第一次使用：填好每台車的預定位置，等各車都停在定位時，到試算表選單「iPad 電量 → 以目前位置校正預定位置」執行一次。</p>
     </section>
 
     <section class="card">
@@ -272,7 +281,7 @@ const TZ = 8 * 3600000;
 
 createApp({
   data() {
-    return { d: { rules: {}, devices: [], carts: [], positions: [] }, saving: '', loaded: false, loading: false, error: '', detail: null,
+    return { d: { rules: {}, devices: [], carts: [], positions: [] }, saving: '', uploading: false, uploadMsg: '', uploadErr: false, loaded: false, loading: false, error: '', detail: null,
       withTeacher: false, hideChecked: false, sortBy: 'slot', copied: false };
   },
   computed: {
@@ -320,6 +329,27 @@ createApp({
         .withSuccessHandler(d => { this.d = d; this.saving = ''; })
         .withFailureHandler(e => { this.saving = ''; alert('儲存失敗：' + ((e && e.message) || e)); this.load(); })
         .setCartHome(p.cart, v);
+    },
+    // 上傳 AirWave CSV：AP 清單先、用戶端清單後（檔名含 ap 的排前面），一個一個送
+    async uploadCsv(ev) {
+      const files = Array.from(ev.target.files || []).sort((a, b) => (/ap/i.test(b.name) - /ap/i.test(a.name)) || a.name.localeCompare(b.name));
+      ev.target.value = '';
+      if (!files.length) return;
+      this.uploading = true; this.uploadErr = false; this.uploadMsg = '';
+      const lines = [];
+      for (const f of files) {
+        try {
+          const text = await f.text();
+          const r = await new Promise((ok, no) => google.script.run.withSuccessHandler(ok).withFailureHandler(no).uploadAirwave(f.name, text));
+          lines.push(...(r.results.length ? r.results : [f.name + '：已存進匯入資料夾']));
+          this.d = r.data;
+        } catch (e) {
+          this.uploadErr = true;
+          lines.push(f.name + '：' + ((e && e.message) || e));
+        }
+      }
+      this.uploadMsg = lines.join('\n');
+      this.uploading = false;
     },
     where(p) {
       const near = p.nearest ? '最接近 ' + p.nearest + '（' + p.nearestM + ' m）' : '';

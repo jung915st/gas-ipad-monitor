@@ -83,3 +83,19 @@ function readSpreadsheetValues_(f, folder) {
   }
   return null;
 }
+
+// 儀表板上傳的 CSV：確認是 AirWave 匯出檔 → 存進匯入資料夾 → 立刻匯入，回傳結果與新的儀表板資料
+function uploadAirwave_(name, text) {
+  if (!text) throw new Error('檔案是空的');
+  if (text.length > 5 * 1024 * 1024) throw new Error('檔案太大（超過 5 MB）');
+  const values = Utilities.parseCsv(text.replace(/^\ufeff/, ''));
+  const aw = parseAirwave(values);
+  if (!aw) throw new Error('不是 AirWave 的 AP 清單或用戶端清單（找不到「裝置、註釋」或「MAC 地址、關聯時間、裝置」欄）');
+  const cfg = readSettings_();
+  if (!cfg['匯入資料夾ID']) throw new Error('還沒有匯入資料夾，請先在試算表執行「初始化／修復設定」');
+  const folder = DriveApp.getFolderById(cfg['匯入資料夾ID']);
+  const safe = (name.replace(/[\\/:*?"<>|]/g, '_').trim() || 'airwave') .replace(/\.csv$/i, '') + '.csv';
+  folder.createFile(Utilities.newBlob(text, 'text/csv', safe));
+  const results = importFromFolder_();
+  return { results: results, data: dashboardData_() };
+}

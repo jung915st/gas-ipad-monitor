@@ -52,6 +52,26 @@ const ss = {
   getSheets: () => Object.values(sheets),
   deleteSheet: s => { delete sheets[s.name]; },
 };
+// 假雲端硬碟：一個匯入資料夾（含「已匯入」子資料夾）
+const drive = { files: [], done: [] };
+let fileSeq = 0;
+function driveFolder(id) {
+  return {
+    getUrl: () => 'https://drive.google.com/drive/folders/' + id,
+    getFoldersByName: () => { let used = false; return { hasNext: () => !used, next: () => { used = true; return { createFolder() {} , _done: true }; } }; },
+    createFolder: () => ({}),
+    createFile: blob => { const f = { name: blob.name, blob, created: ++fileSeq,
+      getName() { return this.name; }, getMimeType: () => blob.type, getBlob: () => blob, getDateCreated() { return this.created; },
+      setName(n) { this.name = n; }, setTrashed() { drive.files = drive.files.filter(x => x !== this); },
+      moveTo() { drive.files = drive.files.filter(x => x !== this); drive.done.push(this); } }; drive.files.push(f); return f; },
+    getFiles: () => { const list = drive.files.slice(); let i = 0; return { hasNext: () => i < list.length, next: () => list[i++] }; },
+  };
+}
+function parseCsv(t) {
+  return t.trim().split(/\r?\n/).map(l => { const o = []; let cur = '', q = false;
+    for (const ch of l) { if (ch === '"') { q = !q; continue; } if (ch === ',' && !q) { o.push(cur); cur = ''; continue; } cur += ch; }
+    o.push(cur); return o; });
+}
 const props = {};
 const ctx = {
   console, JSON, Math, Date: class extends Date { constructor(...a) { if (a.length) super(...a); else super(clock); } static now() { return clock; } },
@@ -64,9 +84,11 @@ const ctx = {
   LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }), getDocumentLock: () => ({ tryLock() { return true; }, releaseLock() {} }) },
   MailApp: { sendEmail: m => mails.push(m) },
   ScriptApp: { getService: () => ({ getUrl: () => 'https://script.google.com/a/macros/example.edu.tw/s/TEST/exec' }) },
-  DriveApp: { getFolderById: id => ({ getUrl: () => 'https://drive.google.com/drive/folders/' + id }) },
+  DriveApp: { getFolderById: id => driveFolder(id) },
+  MimeType: { GOOGLE_SHEETS: 'sheet', CSV: 'text/csv', MICROSOFT_EXCEL: 'xlsx', MICROSOFT_EXCEL_LEGACY: 'xls' },
   ContentService: { createTextOutput: s => ({ s, setMimeType() { return this; } }), MimeType: { JSON: 'json' } },
-  Utilities: { getUuid: () => '00000000-0000-0000-0000-000000000000' },
+  Utilities: { getUuid: () => '00000000-0000-0000-0000-000000000000', parseCsv: t => parseCsv(t),
+    newBlob: (text, type, name) => ({ text, type, name, getDataAsString: () => text }) },
 };
 ctx.module = undefined;
 vm.createContext(ctx);
@@ -75,7 +97,7 @@ const files = fs.readdirSync(dir).filter(f => f.endsWith('.gs')).sort((a, b) => 
 const src = files.map(f => fs.readFileSync(path.join(dir, f), 'utf8')).join('\n;\n') +
   '\n;this.__x = { DEFAULT_RULES, toMs, fmtTime, inWindow, parseBattery, addPoint, evaluate, assignCart, mergeDevices, parseExportRows,' +
   ' readSettings_, setSetting_, ingest_, readRecords_, dashboardData_, setChecked_, doPost, checkHealth_, notifyProblems_, recompute_,' +
-  ' setCartHome_, calibrateHomes_, importAirwave_, readWifi_, readApRooms_, parseAirwave, cartWifi, roomCode, SHEET_WIFI, SHEET_APS, readRefs_, distM, cartPosition, locateCart, parseLatLng, SHEET_REFS,' +
+  ' setCartHome_, calibrateHomes_, importAirwave_, uploadAirwave_, readWifi_, readApRooms_, parseAirwave, cartWifi, roomCode, SHEET_WIFI, SHEET_APS, readRefs_, distM, cartPosition, locateCart, parseLatLng, SHEET_REFS,' +
   ' SETTING_DEFS, DEFAULT_CARTS, STATUS_HEADERS, SHEET_SETTINGS, SHEET_CARTS, SHEET_STATUS, SHEET_LOG };';
 vm.runInContext(src, ctx, { filename: 'all.gs' });
 const G = ctx.__x;
@@ -495,6 +517,25 @@ test('AirWave 匯入：AP 對照 + 用戶端 → 儀表板 Wi-Fi 推算', () => 
   assert.strictEqual(G.dashboardData_().positions.find(p => p.cart === 'B車').wifi.status, 'home');
   assert.strictEqual(G.calibrateHomes_().done.length, 1);
   assert.ok(G.dashboardData_().wifiAt);
+});
+
+test('儀表板上傳 AirWave CSV：存進匯入資料夾並立刻匯入；不是 AirWave 檔就拒絕', () => {
+  G.setSetting_('匯入資料夾ID', 'FOLDER');
+  clock = T('2026-12-08 11:00');
+  assert.throws(() => G.uploadAirwave_('x.csv', '載具名稱,電池\nA01,1'), /不是 AirWave/);
+  assert.strictEqual(drive.files.length, 0);
+  const ap = '\ufeff"裝置","狀態","註釋"\n"AP-T11","Up","達人樓-南-D321電腦教室"\n"AP-022","Up","勤學樓-東-C204"';
+  let r = G.uploadAirwave_('ap_list.csv', ap);
+  assert.ok(r.results[0].indexOf('AP 對照 2 台') >= 0, r.results.join());
+  const cl = '"使用者名稱","角色","MAC 地址","關聯時間","裝置"\n' +
+    [1, 2, 3, 4].map(n => '"u","authenticated","AA:BB:CC:00:00:0' + n + '","12/8/26, 10:50 AM","AP-022"').join('\n');
+  r = G.uploadAirwave_('client_all.csv', cl);
+  assert.ok(r.results[0].indexOf('4／4') >= 0, r.results.join());
+  assert.strictEqual(drive.files.length, 0); // 讀完都移到「已匯入」
+  assert.strictEqual(drive.done.length, 2);
+  const pb = r.data.positions.find(p => p.cart === 'B車');
+  assert.strictEqual(pb.wifi.room, 'C204');
+  assert.strictEqual(pb.wifi.status, 'away'); // 預定位置 D321
 });
 
 test('recompute：改了充電車設定後重新分組', () => {

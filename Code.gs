@@ -52,3 +52,8 @@ function setCartHome(cart, home) {
   setCartHome_(String(cart), String(home || '').trim().slice(0, 40));
   return dashboardData_();
 }
+
+// 儀表板上傳 AirWave CSV（AP 清單或用戶端清單）：先存進匯入資料夾，再立刻執行一次匯入
+function uploadAirwave(name, text) {
+  return uploadAirwave_(String(name || ''), String(text || ''));
+}
