@@ -43,6 +43,10 @@
     .s-ok { --c:var(--ok); } .s-low { --c:var(--low); } .s-danger { --c:var(--danger); } .s-check { --c:var(--check); } .s-stale { --c:var(--stale); } .s-excluded { --c:var(--ex); }
     .pill { background:var(--c); }
     .empty { color:var(--quiet); padding:8px 4px; }
+    .pos td { vertical-align:middle; }
+    .pos input.home { width:110px; font:inherit; font-size:.9rem; padding:4px 6px; border:1px solid var(--line); border-radius:5px; }
+    .g-home { color:var(--ok); font-weight:600; } .g-away { color:var(--low); font-weight:600; } .g-noref, .g-nohome, .g-unknown { color:var(--quiet); }
+    .quiet { color:var(--quiet); }
     .carts { display:grid; grid-template-columns:repeat(auto-fill,minmax(340px,1fr)); gap:12px; }
     .cart { border:1px solid var(--line); border-radius:10px; padding:10px; }
     .cart h3 { margin:0 0 8px; font-size:1rem; display:flex; gap:8px; align-items:baseline; }
@@ -183,6 +187,25 @@
       </div>
     </section>
 
+    <section class="card" v-if="d.positions && d.positions.length">
+      <h2>充電車位置 <span class="pill s-low" v-if="awayCarts">{{ awayCarts }} 車不在預定位置</span></h2>
+      <table class="list pos">
+        <tr><th>充電車</th><th>預定位置</th><th>目前推算</th><th>不在車上</th><th>座標最後變動</th></tr>
+        <tr v-for="p in d.positions" :key="p.cart">
+          <td><b>{{ p.cart }}</b></td>
+          <td><input class="home" :value="p.home" placeholder="例如 C204" maxlength="40" :disabled="saving === p.cart"
+                     @change="saveHome(p, $event.target.value)" @keyup.enter="$event.target.blur()">
+              <small v-if="saving === p.cart">儲存中…</small></td>
+          <td :class="'g-' + p.status">{{ where(p) }}</td>
+          <td><span v-if="!p.away.length" class="quiet">{{ p.n ? '—' : '' }}</span>
+              <span v-else :title="p.away.map(a => a.name + ' ' + a.m + ' 公尺').join('\n')">{{ p.away.length }} 台：{{ p.away.map(a => slotOf(a.name) + '（' + a.m + ' m）').join('、') }}</span></td>
+          <td class="quiet">{{ p.movedAt ? fmt(p.movedAt).slice(5, 16) + '（' + ago(p.movedAt) + '）' : '—' }}</td>
+        </tr>
+      </table>
+      <p class="no-print" style="font-size:.82rem;color:var(--quiet);margin:8px 0 0">位置是用 MDM 回報的平板經緯度推算（取同車平板的中心），誤差約 10～30 公尺、分不出樓層。
+        離車中心超過 {{ d.geo ? d.geo.awayM : 30 }} 公尺的平板列為「不在車上」。第一次使用：填好每台車的預定位置，等各車都停在定位時，到試算表選單「iPad 電量 → 以目前位置校正預定位置」執行一次。</p>
+    </section>
+
     <section class="card">
       <h2>很久沒回報的平板 <span class="pill s-stale" v-if="staleList.length">{{ staleList.length }}</span></h2>
       <p style="margin:0 0 8px;font-size:.88rem;color:var(--quiet)">超過 {{ d.rules.staleHours }} 小時沒跟 MDM 聯絡，電量是舊資料。可能沒電、收在櫃子裡、沒連網或遺失，請找出來開機並連上 Wi-Fi。</p>
@@ -246,7 +269,7 @@ const TZ = 8 * 3600000;
 
 createApp({
   data() {
-    return { d: { rules: {}, devices: [], carts: [] }, loaded: false, loading: false, error: '', detail: null,
+    return { d: { rules: {}, devices: [], carts: [], positions: [] }, saving: '', loaded: false, loading: false, error: '', detail: null,
       withTeacher: false, hideChecked: false, sortBy: 'slot', copied: false };
   },
   computed: {
@@ -258,6 +281,7 @@ createApp({
         .filter(x => this.needs(x) && (this.withTeacher || x.kind !== 'teacher') && !(this.hideChecked && x.checked))
         .sort((a, b) => this.cartRank(a.cart) - this.cartRank(b.cart) || a.cart.localeCompare(b.cart) || this.bySlot(a, b));
     },
+    awayCarts() { return (this.d.positions || []).filter(p => p.status === 'away').length; },
     staleList() { return this.active.filter(x => x.status === 'stale').sort((a, b) => (a.t || 0) - (b.t || 0)); },
     cartList() {
       const groups = {};
@@ -283,6 +307,24 @@ createApp({
       google.script.run.withFailureHandler(e => { x.checked = !checked; alert('儲存失敗：' + ((e && e.message) || e)); })
         .setChecked(x.name, checked);
     },
+    saveHome(p, v) {
+      v = String(v || '').trim();
+      if (v === (p.home || '')) return;
+      this.saving = p.cart;
+      google.script.run
+        .withSuccessHandler(d => { this.d = d; this.saving = ''; })
+        .withFailureHandler(e => { this.saving = ''; alert('儲存失敗：' + ((e && e.message) || e)); this.load(); })
+        .setCartHome(p.cart, v);
+    },
+    where(p) {
+      const near = p.nearest ? '最接近 ' + p.nearest + '（' + p.nearestM + ' m）' : '';
+      if (p.status === 'home') return '在預定位置（' + p.homeM + ' m）';
+      if (p.status === 'away') return '離預定位置 ' + p.homeM + ' m' + (near ? '，' + near : '');
+      if (p.status === 'noref') return '預定位置還沒校正座標' + (near ? '；' + near : '');
+      if (p.status === 'nohome') return near || '請填預定位置';
+      return p.total ? '有座標的平板不足（' + p.n + ' 台）' : '—';
+    },
+    slotOf(name) { const x = this.d.devices.find(v => v.name === name); return !x || !x.slot ? name : x.slot === '師' ? '老師機' : x.slot + '號'; },
     // 充電車順序依「充電車」分頁的排序；不在清單裡的（例如未分車）排最後
     cartRank(n) { const i = this.d.carts.indexOf(n); return i < 0 ? 999 : i; },
     newCart(i) { return i === 0 || this.tasks[i - 1].cart !== this.tasks[i].cart; },

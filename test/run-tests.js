@@ -43,6 +43,7 @@ class Sheet {
   insertRowAfter(r) { this.cells.splice(r, 0, []); }
   deleteRows(r, n) { this.cells.splice(r - 1, n); }
   setFrozenRows() {} setColumnWidth() {}
+  getMaxColumns() { return 26; }
 }
 const sheets = {};
 const ss = {
@@ -74,6 +75,7 @@ const files = fs.readdirSync(dir).filter(f => f.endsWith('.gs')).sort((a, b) => 
 const src = files.map(f => fs.readFileSync(path.join(dir, f), 'utf8')).join('\n;\n') +
   '\n;this.__x = { DEFAULT_RULES, toMs, fmtTime, inWindow, parseBattery, addPoint, evaluate, assignCart, mergeDevices, parseExportRows,' +
   ' readSettings_, setSetting_, ingest_, readRecords_, dashboardData_, setChecked_, doPost, checkHealth_, notifyProblems_, recompute_,' +
+  ' setCartHome_, calibrateHomes_, readRefs_, distM, cartPosition, locateCart, parseLatLng, SHEET_REFS,' +
   ' SETTING_DEFS, DEFAULT_CARTS, STATUS_HEADERS, SHEET_SETTINGS, SHEET_CARTS, SHEET_STATUS, SHEET_LOG };';
 vm.runInContext(src, ctx, { filename: 'all.gs' });
 const G = ctx.__x;
@@ -233,6 +235,45 @@ test('parseExportRows：找表頭、百分比電量、從標籤文字比對已�
   assert.ok(G.parseExportRows([['載具名稱', '產品名稱']], []).error.indexOf('電池') >= 0);
 });
 
+
+// ---------- 充電車位置 ----------
+const BASE = [24.15, 120.68];
+const at = (dn, de) => [BASE[0] + dn / 111195, BASE[1] + de / (111195 * Math.cos(BASE[0] * Math.PI / 180))]; // 往北 dn、往東 de 公尺
+
+test('位置：經緯度解析與距離', () => {
+  same(G.parseLatLng('24.1500001', '120.68'), [24.15, 120.68]);
+  assert.strictEqual(G.parseLatLng('', '120.6'), null);
+  assert.strictEqual(G.parseLatLng(0, 0), null);
+  assert.strictEqual(G.parseLatLng('abc', 1), null);
+  assert.ok(Math.abs(G.distM(at(0, 0), at(30, 40)) - 50) < 0.5);
+});
+
+test('位置：車中心用中位數，離群的平板列為不在車上', () => {
+  const ds = [[0, 0], [2, 1], [-1, 2], [1, -2], [-2, -1], [60, 0]].map((p, i) => ({ name: 'B0' + (i + 1), g: at(p[0], p[1]).concat([1000 + i]) }));
+  const p = G.cartPosition(ds.concat([{ name: 'B09', g: null }]), { awayM: 30 });
+  assert.strictEqual(p.n, 6);
+  assert.strictEqual(p.inliers, 5);
+  assert.ok(G.distM(p.center, BASE) < 2);
+  assert.strictEqual(p.away.length, 1);
+  assert.strictEqual(p.away[0].name, 'B06');
+  assert.ok(p.away[0].m >= 58 && p.away[0].m <= 62);
+  assert.strictEqual(p.movedAt, 1004);
+  assert.strictEqual(G.cartPosition(ds.slice(0, 2)).center, null);
+});
+
+test('位置：跟預定位置、參考點比較', () => {
+  const pos = { center: at(0, 0) };
+  const refs = [{ name: 'C204', g: at(5, 0) }, { name: 'D101', g: at(-80, 0) }];
+  assert.strictEqual(G.locateCart(pos, 'C204', refs, { homeM: 25 }).status, 'home');
+  const away = G.locateCart(pos, 'D101', refs, { homeM: 25 });
+  assert.strictEqual(away.status, 'away');
+  assert.strictEqual(away.homeM, 80);
+  assert.strictEqual(away.nearest, 'C204');
+  assert.strictEqual(G.locateCart(pos, 'A301', refs).status, 'noref');
+  assert.strictEqual(G.locateCart(pos, '', refs).status, 'nohome');
+  assert.strictEqual(G.locateCart({ center: null }, 'C204', refs).status, 'unknown');
+});
+
 // ---------- 整合：試算表、收集器、通知、過期備案 ----------
 function setupSheets() {
   const s = ss.insertSheet(G.SHEET_SETTINGS);
@@ -346,6 +387,51 @@ test('收集器回報已登出：立刻寄重新登入通知，且只寄一次',
   const logouts = [];
   for (let r = 2; r <= log.getLastRow(); r++) if (String(log.get(r, 5)).indexOf('SudoMDM 已登出') === 0) logouts.push(r);
   assert.strictEqual(logouts.length, 1);
+});
+
+test('充電車位置：收集器送座標 → 填預定位置 → 校正 → 車移走後顯示離開', () => {
+  clock = T('2026-12-08 09:00');
+  const bdev = (n, dn, de) => Object.assign(dev('B0' + n + 'S-lres-111eLearning', ['B車', '學生機'], '1', '2026-12-08 08:55:00'),
+    { lat: String(at(dn, de)[0]), lng: String(at(dn, de)[1]), mac: 'AA:BB:CC:00:00:0' + n });
+  send([bdev(1, 0, 0), bdev(2, 2, 1), bdev(3, -1, 2), bdev(4, 1, -2)]);
+  let b1 = G.readRecords_().find(r => r.name.startsWith('B01'));
+  assert.ok(b1.g && G.distM(b1.g, BASE) < 0.5);
+  assert.strictEqual(b1.g[2], clock);
+  assert.strictEqual(b1.mac, 'aa:bb:cc:00:00:01');
+  // 手動匯出的 Excel 沒有座標 → 保留舊座標
+  G.ingest_([dev('B01S-lres-111eLearning', ['B車'], '90%', '2026-12-08 09:10:00')], 'excel', { full: false, note: 'x.xlsx' });
+  b1 = G.readRecords_().find(r => r.name.startsWith('B01'));
+  assert.ok(b1.g && b1.mac);
+  // 預定位置：儀表板填 → 寫在充電車第 5 欄
+  G.setCartHome_('B車', 'C204');
+  assert.strictEqual(sheets[G.SHEET_CARTS].get(1, 5), '預定位置（教室）');
+  assert.strictEqual(sheets[G.SHEET_CARTS].get(3, 5), 'C204');
+  assert.throws(() => G.setCartHome_('Z車', 'X'));
+  let pb = G.dashboardData_().positions.find(p => p.cart === 'B車');
+  assert.strictEqual(pb.status, 'noref');
+  assert.strictEqual(pb.home, 'C204');
+  assert.ok(!('center' in pb));
+  // 校正：目前中心寫進位置參考點
+  const r = G.calibrateHomes_();
+  assert.strictEqual(r.done.length, 1);
+  assert.ok(r.skipped.length === 0);
+  assert.strictEqual(G.readRefs_().length, 1);
+  assert.strictEqual(G.readRefs_()[0].name, 'C204');
+  pb = G.dashboardData_().positions.find(p => p.cart === 'B車');
+  assert.strictEqual(pb.status, 'home');
+  assert.strictEqual(pb.n, 4);
+  // 再校正一次不會重複新增
+  G.calibrateHomes_();
+  assert.strictEqual(G.readRefs_().length, 1);
+  // 車移到 70 公尺外，其中一台留在原地
+  clock = T('2026-12-08 10:00');
+  send([bdev(1, 70, 0), bdev(2, 72, 1), bdev(3, 69, 2), bdev(4, 1, -2)]);
+  pb = G.dashboardData_().positions.find(p => p.cart === 'B車');
+  assert.strictEqual(pb.status, 'away');
+  assert.ok(pb.homeM >= 66 && pb.homeM <= 74, String(pb.homeM));
+  assert.strictEqual(pb.away.length, 1);
+  assert.ok(pb.away[0].name.startsWith('B04'));
+  assert.strictEqual(pb.movedAt, clock);
 });
 
 test('recompute：改了充電車設定後重新分組', () => {

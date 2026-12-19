@@ -200,7 +200,17 @@ function normalizeIncoming(d) {
     os: String((d && d.os) || ''),
     model: String((d && d.model) || ''),
     teacher: !!(d && d.teacher),
+    g: parseLatLng(d && d.lat, d && d.lng),
+    mac: String((d && d.mac) || '').trim().toLowerCase(),
   };
+}
+
+// 經緯度 → [lat, lng]（6 位小數，約 0.1 公尺）；沒有或不合理就回 null
+function parseLatLng(lat, lng) {
+  if (lat === null || lat === undefined || lat === '' || lng === null || lng === undefined || lng === '') return null;
+  const a = Number(lat), b = Number(lng);
+  if (!isFinite(a) || !isFinite(b) || Math.abs(a) > 90 || Math.abs(b) > 180 || (a === 0 && b === 0)) return null;
+  return [Math.round(a * 1e6) / 1e6, Math.round(b * 1e6) / 1e6];
 }
 
 // existing: 目前的紀錄陣列；incoming: 原始資料陣列
@@ -224,11 +234,14 @@ function mergeDevices(existing, incoming, opts) {
     const history = addPoint(old.history || [], newer ? d.t : null, newer ? d.bat : null, now, opts.rules);
     let checkedAt = old.checkedAt || null;
     if (checkedAt && t && t > checkedAt) checkedAt = null; // 有新的回報 → 勾選自動取消
+    // 位置：g = [lat, lng, 座標最後變動時間]；這次沒座標（例如 Excel）就沿用舊的
+    let g = old.g || null;
+    if (d.g) g = (old.g && old.g[0] === d.g[0] && old.g[1] === d.g[1]) ? old.g : [d.g[0], d.g[1], now];
     out.push({
       name: d.name, cart: place.cart, slot: place.slot, kind: place.kind, excluded: place.excluded,
       bat: bat === undefined ? null : bat, t: t, os: d.os || old.os || '', model: d.model || old.model || '',
       labels: d.labels.length ? d.labels : (old.labels || []),
-      history: history, checkedAt: checkedAt,
+      history: history, checkedAt: checkedAt, g: g, mac: d.mac || old.mac || '',
       source: newer ? opts.source : (old.source || opts.source),
       receivedAt: now,
     });
@@ -239,6 +252,67 @@ function mergeDevices(existing, incoming, opts) {
       out.push(Object.assign({}, r, { history: addPoint(r.history || [], null, null, now, opts.rules) }));
     });
   }
+  return out;
+}
+
+// ---------- 充電車位置 ----------
+
+const DEFAULT_GEO = { awayM: 30, homeM: 25, minDevices: 3 };
+
+// 兩點距離（公尺）；a、b = [lat, lng]。校園範圍用平面近似即可
+function distM(a, b) {
+  const R = 6371000, rad = Math.PI / 180;
+  const x = (b[1] - a[1]) * rad * Math.cos((a[0] + b[0]) / 2 * rad);
+  const y = (b[0] - a[0]) * rad;
+  return Math.sqrt(x * x + y * y) * R;
+}
+
+function median_(arr) {
+  const s = arr.slice().sort((p, q) => p - q);
+  const n = s.length;
+  return n ? (n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2) : null;
+}
+
+// 一台車的平板 → 車的中心（中位數，先剔除離群再算一次）與不在車上的平板
+// devices: [{ name, g:[lat,lng,...] }]；opt.awayM 離中心超過幾公尺算「不在車上」
+function cartPosition(devices, opt) {
+  const o = Object.assign({}, DEFAULT_GEO, opt || {});
+  const pts = (devices || []).filter(d => d.g && isFinite(d.g[0]) && isFinite(d.g[1]));
+  if (pts.length < o.minDevices) return { n: pts.length, center: null, inliers: 0, spreadM: null, away: [], movedAt: null };
+  const mid = list => [median_(list.map(d => d.g[0])), median_(list.map(d => d.g[1]))];
+  let c = mid(pts);
+  const near = pts.filter(d => distM(c, d.g) <= o.awayM);
+  if (near.length >= o.minDevices) c = mid(near);
+  const inl = pts.filter(d => distM(c, d.g) <= o.awayM);
+  const away = pts.filter(d => distM(c, d.g) > o.awayM)
+    .map(d => ({ name: d.name, m: Math.round(distM(c, d.g)) }))
+    .sort((p, q) => q.m - p.m);
+  const moved = inl.map(d => d.g[2]).filter(Boolean);
+  return {
+    n: pts.length, center: [Math.round(c[0] * 1e6) / 1e6, Math.round(c[1] * 1e6) / 1e6],
+    inliers: inl.length,
+    spreadM: Math.round(median_(inl.map(d => distM(c, d.g))) || 0),
+    away: away,
+    movedAt: moved.length ? Math.max.apply(null, moved) : null,
+  };
+}
+
+// 車的中心 → 跟預定位置、參考點比較
+// refs: [{ name, g:[lat,lng] }]（試算表「位置參考點」）；home: 預定位置名稱
+// 回傳 status：home（在預定位置）、away（離開預定位置）、nohome（沒填預定位置）、noref（預定位置還沒校正座標）、unknown（座標不足）
+function locateCart(pos, home, refs, opt) {
+  const o = Object.assign({}, DEFAULT_GEO, opt || {});
+  const out = { status: 'unknown', homeM: null, nearest: '', nearestM: null };
+  if (!pos || !pos.center) return out;
+  const list = (refs || []).filter(r => r && r.name && r.g)
+    .map(r => ({ name: r.name, m: distM(pos.center, r.g) })).sort((p, q) => p.m - q.m);
+  if (list.length) { out.nearest = list[0].name; out.nearestM = Math.round(list[0].m); }
+  const h = String(home || '').trim();
+  if (!h) { out.status = 'nohome'; return out; }
+  const ref = list.filter(r => r.name === h)[0];
+  if (!ref) { out.status = 'noref'; return out; }
+  out.homeM = Math.round(ref.m);
+  out.status = ref.m <= o.homeM ? 'home' : 'away';
   return out;
 }
 
@@ -293,5 +367,6 @@ function parseExportRows(values, knownLabels) {
 // Node 測試用
 if (typeof module !== 'undefined') {
   module.exports = { DEFAULT_RULES, STATUS_LABEL, toMs, fmtTime, localMinuteOfDay, inWindow, parseBattery, addPoint,
-    evaluate, needsCheck, isAlert, assignCart, normalizeIncoming, mergeDevices, compareUrgency, parseExportRows };
+    evaluate, needsCheck, isAlert, assignCart, normalizeIncoming, mergeDevices, compareUrgency, parseExportRows,
+    parseLatLng, distM, cartPosition, locateCart, DEFAULT_GEO };
 }

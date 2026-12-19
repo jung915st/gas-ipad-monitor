@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SudoMDM iPad 電量收集器
 // @namespace    https://github.com/jung915st/gas-ipad-monitor
-// @version      1.2.0
+// @version      1.3.0
 // @description  在已登入的 SudoMDM 後台，每 15 分鐘讀取全部 iPad 的電量與回報時間，送到學校的 Google Apps Script 儀表板
 // @match        https://www.sudomdm.com/admin/v5/*
 // @grant        GM_xmlhttpRequest
@@ -29,7 +29,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.2.0';
+  const VERSION = '1.3.0';
   const DEFAULT_RELOAD_MIN = 30;
   const INTERVAL_MIN = 15;
   const MIN_GAP_MIN = 10;
@@ -144,6 +144,8 @@
         os: x.OSVersion || '',
         model: x.model_name || x.ProductName || '',
         teacher: String(x.is_teacher2) === '1',
+        lat: x.lat, lng: x.lng,          // MDM 回報的經緯度（推算充電車位置用）
+        mac: x.WiFiMAC || '',            // Wi-Fi MAC（之後對照 AP 連線紀錄用）
       }))
       .filter(x => x.name);
   }

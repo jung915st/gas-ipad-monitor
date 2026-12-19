@@ -8,7 +8,7 @@ function doGet() {
 }
 
 // 收集器（Tampermonkey）POST JSON：
-//   { token, type: 'devices', version, collectedAt, devices: [{ name, labels, bat, last, os, model, teacher }] }
+//   { token, type: 'devices', version, collectedAt, devices: [{ name, labels, bat, last, os, model, teacher, lat, lng, mac }] }
 //   { token, type: 'status', loggedIn: false }
 function doPost(e) {
   let body;
@@ -45,4 +45,10 @@ function getDashboard() {
 
 function setChecked(name, checked) {
   return setChecked_(String(name), !!checked);
+}
+
+// 儀表板改充電車的「預定位置」，回傳新的儀表板資料
+function setCartHome(cart, home) {
+  setCartHome_(String(cart), String(home || '').trim().slice(0, 40));
+  return dashboardData_();
 }

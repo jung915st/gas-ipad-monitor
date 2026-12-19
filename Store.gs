@@ -16,7 +16,7 @@ function readRecords_() {
         bat: r[4] === '' ? null : Number(r[4]),
         t: d.t || toMs(r[5]), os: String(r[6]), model: String(r[7]),
         labels: String(r[8]).split('、').map(s => s.trim()).filter(Boolean),
-        excluded: !!d.x, history: d.h || [], checkedAt: d.c || null,
+        excluded: !!d.x, history: d.h || [], checkedAt: d.c || null, g: d.g || null, mac: d.m || '',
         source: String(r[12]), receivedAt: d.r || toMs(r[13]),
       };
     });
@@ -33,7 +33,8 @@ function writeRecords_(records, now, rules) {
       r.bat === null || r.bat === undefined ? '' : String(r.bat), fmtTime(r.t), r.os, r.model, (r.labels || []).join('、'),
       STATUS_LABEL[ev.status], ev.reasons.join('；'), r.checkedAt ? fmtTime(r.checkedAt) : '',
       r.source === 'excel' ? '手動匯出' : '收集器', fmtTime(r.receivedAt),
-      JSON.stringify({ t: r.t, h: r.history, c: r.checkedAt || undefined, x: r.excluded ? 1 : undefined, r: r.receivedAt })];
+      JSON.stringify({ t: r.t, h: r.history, c: r.checkedAt || undefined, x: r.excluded ? 1 : undefined, r: r.receivedAt,
+        g: r.g || undefined, m: r.mac || undefined })];
   });
   const old = sh.getLastRow() - 1;
   if (old > 0) sh.getRange(2, 1, old, DATA_COL).clearContent();
@@ -104,7 +105,8 @@ function dashboardData_() {
   const rules = rulesFromSettings_(cfg);
   const props = PropertiesService.getScriptProperties().getProperties();
   const carts = readCarts_();
-  const devices = readRecords_().map(r => {
+  const records = readRecords_();
+  const devices = records.map(r => {
     const ev = evaluate(r, now, rules);
     return {
       name: r.name, cart: r.cart, slot: r.slot, kind: r.kind, bat: r.bat, t: r.t, os: r.os, model: r.model,
@@ -129,7 +131,72 @@ function dashboardData_() {
     rules: Object.assign({}, DEFAULT_RULES, rules),
     carts: carts.slice().sort((a, b) => a.order - b.order).map(c => c.name),
     devices: devices,
+    geo: geoFromSettings_(cfg),
+    positions: cartPositions_(records, carts, readRefs_(), geoFromSettings_(cfg)),
   };
+}
+
+// 各車位置（給儀表板，不含座標）
+function cartPositions_(records, carts, refs, geo) {
+  return carts.slice().sort((a, b) => a.order - b.order).map(c => {
+    const mine = records.filter(r => r.cart === c.name && !r.excluded);
+    const pos = cartPosition(mine, geo);
+    const loc = locateCart(pos, c.home, refs, geo);
+    return {
+      cart: c.name, home: c.home, total: mine.length, n: pos.n, inliers: pos.inliers, spreadM: pos.spreadM,
+      away: pos.away, movedAt: pos.movedAt, status: loc.status, homeM: loc.homeM, nearest: loc.nearest, nearestM: loc.nearestM,
+    };
+  });
+}
+
+// 儀表板改「預定位置」
+function setCartHome_(cart, home) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    ensureGeoSheets_();
+    const sh = sheet_(SHEET_CARTS);
+    const n = sh.getLastRow() - 1;
+    const rows = n > 0 ? sh.getRange(2, 1, n, 2).getValues() : [];
+    for (let i = 0; i < rows.length; i++) {
+      if (cartRow_(rows[i]).name === cart) {
+        sh.getRange(i + 2, 5).setValue(home);
+        return { ok: true, cart: cart, home: home };
+      }
+    }
+    throw new Error('找不到充電車：' + cart);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// 每台車目前中心 → 寫成它預定位置的參考點
+function calibrateHomes_() {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    ensureGeoSheets_();
+    const cfg = readSettings_();
+    const geo = geoFromSettings_(cfg);
+    const records = readRecords_();
+    const sh = sheet_(SHEET_REFS);
+    const n = sh.getLastRow() - 1;
+    const names = n > 0 ? sh.getRange(2, 1, n, 1).getValues().map(r => String(r[0]).trim()) : [];
+    const done = [], skipped = [];
+    readCarts_().forEach(c => {
+      if (!c.home) return;
+      const pos = cartPosition(records.filter(r => r.cart === c.name && !r.excluded), geo);
+      if (!pos.center) { skipped.push(c.name + '（座標不足）'); return; }
+      const row = [c.home, pos.center[0], pos.center[1], '校正：' + c.name + '（' + pos.inliers + ' 台）', fmtTime(Date.now())];
+      const i = names.indexOf(c.home);
+      if (i >= 0) sh.getRange(i + 2, 1, 1, 5).setValues([row]);
+      else { sh.appendRow(row); names.push(c.home); }
+      done.push(c.name + '→' + c.home);
+    });
+    return { done: done, skipped: skipped };
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function setChecked_(name, checked) {

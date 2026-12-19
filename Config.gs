@@ -1,11 +1,14 @@
 // Config.gs — 版本、試算表分頁、設定讀取、初始化與選單
 
-const APP_VERSION = '1.2.1';
+const APP_VERSION = '1.3.0';
 
 const SHEET_SETTINGS = '設定';
 const SHEET_CARTS = '充電車';
 const SHEET_STATUS = '平板狀態';
 const SHEET_LOG = '接收紀錄';
+const SHEET_REFS = '位置參考點';
+const CART_HOME_HEADER = '預定位置（教室）';
+const REF_HEADERS = ['位置', '緯度', '經度', '來源', '更新時間'];
 const LOG_MAX_ROWS = 500;
 const IMPORT_FOLDER_NAME = 'iPad 電量匯入（SudoMDM Excel）';
 const IMPORTED_SUBFOLDER = '已匯入';
@@ -26,6 +29,8 @@ const SETTING_DEFS = [
   ['排除標籤', '故障移出,待報廢', '有這些標籤的平板不列入巡檢，逗號分隔'],
   ['匯入資料夾ID', '', '初始化時自動建立；把 SudoMDM 匯出的 Excel 放進這個資料夾'],
   ['收集密鑰', '', '初始化時自動產生；填到 Tampermonkey 收集腳本'],
+  ['離車判定距離(公尺)', 30, '平板離所屬充電車中心超過這個距離，列為「不在車上」（MDM 定位誤差約 10～30 公尺）'],
+  ['位置判定距離(公尺)', 25, '充電車中心離「預定位置」的參考點在這個距離內，算「在預定位置」'],
   ['網頁網址', '', '儀表板正式部署網址（結尾 /exec，例如 https://script.google.com/a/macros/學校網域/s/部署ID/exec）；收集腳本與通知信都用這個網址'],
 ];
 
@@ -86,12 +91,41 @@ function rulesFromSettings_(cfg) {
 function readCarts_() {
   const sh = sheet_(SHEET_CARTS);
   if (!sh || sh.getLastRow() < 2) return DEFAULT_CARTS.map(cartRow_);
-  return sh.getRange(2, 1, sh.getLastRow() - 1, 4).getValues()
+  return sh.getRange(2, 1, sh.getLastRow() - 1, Math.min(5, sh.getMaxColumns())).getValues()
     .filter(r => String(r[0]).trim())
     .map(cartRow_);
 }
 function cartRow_(r) {
-  return { label: String(r[0]).trim(), name: String(r[1] || r[0]).trim(), kind: String(r[2]).indexOf('教師') >= 0 ? 'teacher' : 'student', order: num_(r[3], 99) };
+  return { label: String(r[0]).trim(), name: String(r[1] || r[0]).trim(), kind: String(r[2]).indexOf('教師') >= 0 ? 'teacher' : 'student', order: num_(r[3], 99),
+    home: String(r[4] === undefined ? '' : r[4]).trim() };
+}
+
+// 位置參考點：[{ name, g:[lat,lng], source, at }]
+function readRefs_() {
+  const sh = sheet_(SHEET_REFS);
+  if (!sh || sh.getLastRow() < 2) return [];
+  return sh.getRange(2, 1, sh.getLastRow() - 1, 5).getValues()
+    .map(r => ({ name: String(r[0]).trim(), g: parseLatLng(r[1], r[2]), source: String(r[3]), at: r[4] }))
+    .filter(r => r.name && r.g);
+}
+
+function geoFromSettings_(cfg) {
+  return { awayM: num_(cfg['離車判定距離(公尺)'], DEFAULT_GEO.awayM), homeM: num_(cfg['位置判定距離(公尺)'], DEFAULT_GEO.homeM), minDevices: DEFAULT_GEO.minDevices };
+}
+
+// 充電車第 5 欄「預定位置」與「位置參考點」分頁（舊試算表沒有的話補上）
+function ensureGeoSheets_() {
+  const c = sheet_(SHEET_CARTS);
+  if (c && String(c.getRange(1, 5).getValue()).trim() === '') {
+    c.getRange(1, 5).setValue(CART_HOME_HEADER).setFontWeight('bold');
+    c.setColumnWidth(5, 160);
+  }
+  if (!sheet_(SHEET_REFS)) {
+    const r = ss_().insertSheet(SHEET_REFS);
+    r.getRange(1, 1, 1, REF_HEADERS.length).setValues([REF_HEADERS]).setFontWeight('bold');
+    r.setFrozenRows(1);
+    r.getRange(1, 6).setValue('說明：「位置」要跟充電車的預定位置寫法一樣（例如 C204）。可用選單「以目前位置校正預定位置」自動填，也可自己從 Google 地圖查經緯度填入。');
+  }
 }
 
 // ---------- 選單與初始化 ----------
@@ -103,6 +137,7 @@ function onOpen() {
     .addSeparator()
     .addItem('立即檢查匯入資料夾', 'menuImportNow')
     .addItem('重新計算狀態', 'menuRecompute')
+    .addItem('以目前位置校正預定位置（車都在定位時執行）', 'menuCalibrate')
     .addItem('寄送測試信', 'menuTestMail')
     .addSeparator()
     .addItem('關於', 'menuAbout')
@@ -128,6 +163,7 @@ function setup_() {
     c.getRange(2, 1, DEFAULT_CARTS.length, 4).setValues(DEFAULT_CARTS);
     c.setColumnWidth(1, 220); c.setFrozenRows(1);
   }
+  ensureGeoSheets_();
   if (!sheet_(SHEET_STATUS)) {
     const s = ss.insertSheet(SHEET_STATUS);
     s.getRange(1, 1, 1, STATUS_HEADERS.length).setValues([STATUS_HEADERS]).setFontWeight('bold');
@@ -190,6 +226,16 @@ function menuImportNow() {
 function menuRecompute() {
   recompute_();
   SpreadsheetApp.getUi().alert('已依最新設定重新計算全部平板狀態。');
+}
+
+function menuCalibrate() {
+  const ui = SpreadsheetApp.getUi();
+  const ok = ui.alert('以目前位置校正預定位置',
+    '會把每台車「目前推算的中心座標」存成它「預定位置」的參考點。\n請確定各車現在都停在預定位置，再按「確定」。', ui.ButtonSet.OK_CANCEL);
+  if (ok !== ui.Button.OK) return;
+  const r = calibrateHomes_();
+  ui.alert('已校正 ' + r.done.length + ' 台車' + (r.done.length ? '：' + r.done.join('、') : '') +
+    (r.skipped.length ? '\n\n沒校正：' + r.skipped.join('、') : ''));
 }
 
 function menuTestMail() {
