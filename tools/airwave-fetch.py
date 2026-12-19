@@ -2,7 +2,8 @@
 """AirWave → GAS：查每台平板最近連線的 AP，送到 iPad 電量監控站（只用 Python 標準函式庫）。
 
 在 obsv01 執行（校內網路才連得到 AirWave）：
-  python3 tools/airwave-fetch.py --probe     登入並列出 AirWave 回應的欄位結構（不送資料，檢查用）
+  python3 tools/airwave-fetch.py --google-login   第一次：用學校帳號授權（儀表板限網域登入，送資料要帶 Google 權杖）
+  python3 tools/airwave-fetch.py --probe [MAC]    只登入 AirWave，列出回應的欄位結構（不碰 GAS，檢查用）
   python3 tools/airwave-fetch.py --dry-run   全部跑一次但不送到 GAS，只印統計
   python3 tools/airwave-fetch.py             正式執行（cron 每天跑）
 
@@ -13,6 +14,8 @@
   AIRWAVE_INSECURE=1        AirWave 憑證鏈不完整時設 1（只對 AirWave 關閉驗證，送 GAS 仍驗證）
   GAS_URL=https://script.google.com/a/<網域>/macros/s/<部署ID>/exec
   GAS_TOKEN=...             試算表「設定」的收集密鑰
+  GOOGLE_CLIENT_SECRET=     （選填）OAuth 桌面用戶端 JSON，預設 ~/.clasp-home/client_secret.json
+  GOOGLE_TOKEN_FILE=        （選填）授權後的權杖檔，預設 ~/.airwave-google-token.json
 """
 import http.cookiejar
 import json
@@ -38,10 +41,68 @@ def load_env(path):
                 continue
             k, v = line.split('=', 1)
             cfg[k.strip()] = v.strip().strip('"').strip("'")
-    for k in ('AIRWAVE_URL', 'AIRWAVE_USER', 'AIRWAVE_PASS', 'GAS_URL', 'GAS_TOKEN'):
-        if not cfg.get(k):
-            sys.exit('設定檔缺少 ' + k + '：' + path)
+    cfg.setdefault('GOOGLE_CLIENT_SECRET', os.path.expanduser('~/.clasp-home/client_secret.json'))
+    cfg.setdefault('GOOGLE_TOKEN_FILE', os.path.expanduser('~/.airwave-google-token.json'))
     return cfg
+
+
+def need(cfg, *keys):
+    for k in keys:
+        if not cfg.get(k):
+            sys.exit('設定檔缺少 ' + k + '：' + ENV_FILE)
+
+
+# ---------- Google 授權：儀表板網頁應用程式限學校網域，伺服器呼叫要帶使用者的 OAuth 權杖 ----------
+GOOGLE_SCOPE = 'https://www.googleapis.com/auth/drive.readonly'  # Apps Script 網頁應用程式接受帶 Drive 權限的權杖
+REDIRECT = 'http://localhost:8765/'
+
+
+def client_secret(cfg):
+    with open(cfg['GOOGLE_CLIENT_SECRET'], encoding='utf-8') as f:
+        j = json.load(f)
+    j = j.get('installed') or j.get('web') or j
+    return j['client_id'], j['client_secret']
+
+
+def post_form(url, fields):
+    data = urllib.parse.urlencode(fields).encode()
+    with urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=30) as r:
+        return json.loads(r.read().decode('utf-8'))
+
+
+def google_login(cfg):
+    cid, csec = client_secret(cfg)
+    url = 'https://accounts.google.com/o/oauth2/v2/auth?' + urllib.parse.urlencode({
+        'client_id': cid, 'redirect_uri': REDIRECT, 'response_type': 'code', 'scope': GOOGLE_SCOPE,
+        'access_type': 'offline', 'prompt': 'consent'})
+    print('1. 用瀏覽器打開下面網址，以學校帳號（部署儀表板的那個帳號）登入並允許：\n\n' + url + '\n')
+    print('2. 允許後瀏覽器會跳到 localhost 並顯示「無法連線」，這是正常的。')
+    pasted = input('3. 把那一頁網址列的完整網址貼在這裡，按 Enter：').strip()
+    qs = urllib.parse.parse_qs(urllib.parse.urlparse(pasted).query)
+    code = (qs.get('code') or [pasted])[0]
+    tok = post_form('https://oauth2.googleapis.com/token', {
+        'code': code, 'client_id': cid, 'client_secret': csec, 'redirect_uri': REDIRECT, 'grant_type': 'authorization_code'})
+    if not tok.get('refresh_token'):
+        sys.exit('沒有拿到 refresh token：' + json.dumps({k: v for k, v in tok.items() if 'token' not in k}))
+    path = cfg['GOOGLE_TOKEN_FILE']
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        json.dump({'refresh_token': tok['refresh_token']}, f)
+    print('已存到 ' + path + '（權限 600）')
+
+
+def google_access_token(cfg):
+    path = cfg['GOOGLE_TOKEN_FILE']
+    if not os.path.exists(path):
+        sys.exit('還沒授權：請先執行 python3 tools/airwave-fetch.py --google-login')
+    with open(path, encoding='utf-8') as f:
+        rt = json.load(f)['refresh_token']
+    cid, csec = client_secret(cfg)
+    tok = post_form('https://oauth2.googleapis.com/token', {
+        'refresh_token': rt, 'client_id': cid, 'client_secret': csec, 'grant_type': 'refresh_token'})
+    if 'access_token' not in tok:
+        sys.exit('Google 授權失效，請重新執行 --google-login')
+    return tok['access_token']
 
 
 def local(tag):
@@ -132,9 +193,10 @@ def latest_association(root, names):
     return best
 
 
-def gas_post(cfg, body):
+def gas_post(cfg, body, access_token):
     data = json.dumps(dict(body, token=cfg['GAS_TOKEN'])).encode()
-    req = urllib.request.Request(cfg['GAS_URL'], data=data, headers={'Content-Type': 'text/plain;charset=utf-8'})
+    req = urllib.request.Request(cfg['GAS_URL'], data=data, headers={
+        'Content-Type': 'text/plain;charset=utf-8', 'Authorization': 'Bearer ' + access_token})
     with urllib.request.urlopen(req, timeout=120) as r:  # Apps Script 302 轉址到結果頁，urllib 會自動跟
         return json.loads(r.read().decode('utf-8'))
 
@@ -155,8 +217,25 @@ def outline(el, depth=0, seen=None, out=None):
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else ''
     cfg = load_env(ENV_FILE)
+    if mode == '--google-login':
+        return google_login(cfg)
+    need(cfg, 'AIRWAVE_URL', 'AIRWAVE_USER', 'AIRWAVE_PASS')
+    if mode == '--probe':  # 只測 AirWave
+        aw = AirWave(cfg)
+        aw.login()
+        root = aw.xml('ap_list.xml')
+        print('AirWave 登入成功，AP %d 台' % len(ap_names(root)))
+        print('ap_list.xml 結構：\n' + '\n'.join(outline(root)))
+        mac = norm_mac(sys.argv[2]) if len(sys.argv) > 2 else ''
+        if mac:
+            cd = aw.xml('client_detail.xml', {'mac': colon_mac(mac)})
+            print('client_detail.xml 結構：\n' + '\n'.join(outline(cd)))
+            print('最近連線：' + repr(latest_association(cd, ap_names(root))))
+        return
+    need(cfg, 'GAS_URL', 'GAS_TOKEN')
     started = time.time()
-    macs = gas_post(cfg, {'type': 'airwave-macs'})
+    token = google_access_token(cfg)
+    macs = gas_post(cfg, {'type': 'airwave-macs'}, token)
     if not macs.get('ok'):
         sys.exit('GAS 拒絕：' + str(macs.get('error')))
     macs = [m for m in (norm_mac(x) for x in macs['macs']) if m]
@@ -164,13 +243,6 @@ def main():
     aw.login()
     names = ap_names(aw.xml('ap_list.xml'))
     print('平板 %d 台、AirWave AP %d 台' % (len(macs), len(names)))
-    if mode == '--probe':
-        print('ap_list.xml 結構：')
-        print('\n'.join(outline(aw.xml('ap_list.xml'))))
-        if macs:
-            print('client_detail.xml 結構（第 1 台平板）：')
-            print('\n'.join(outline(aw.xml('client_detail.xml', {'mac': colon_mac(macs[0])}))))
-        return
     clients, miss, err = [], 0, 0
     for m in macs:
         try:
@@ -187,7 +259,7 @@ def main():
     print('有連線紀錄 %d 台、沒有紀錄 %d 台、查詢失敗 %d 台（%.0f 秒）' % (len(clients), miss, err, time.time() - started))
     if mode == '--dry-run' or not clients:
         return
-    r = gas_post(cfg, {'type': 'airwave', 'clients': clients})
+    r = gas_post(cfg, {'type': 'airwave', 'clients': clients}, token)
     print('GAS：' + json.dumps(r, ensure_ascii=False))
     if not r.get('ok'):
         sys.exit(1)
